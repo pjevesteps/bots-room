@@ -15,6 +15,15 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSock
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from workers.structural_bridge import (
+    get_backend_url,
+    probe_backend,
+    run_boq_estimator,
+    run_plan_scanner,
+    run_qa_inspector,
+    run_structural_designer,
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("BOTS_ROOM_DATA_DIR", str(BASE_DIR))).resolve()
 PIPELINE_STEP_DELAY = float(os.environ.get("PIPELINE_STEP_DELAY", "1.2"))
@@ -26,6 +35,12 @@ SHIP_DIR = DATA_DIR / "03_ready_to_ship"
 STATE_FILE = DATA_DIR / "state.json"
 
 WORKSPACE_DIRS = (INBOX_DIR, DESIGN_DIR, BUILD_DIR, SHIP_DIR)
+ZONE_MAP: dict[str, Path] = {
+    "inbox": INBOX_DIR,
+    "design_studio": DESIGN_DIR,
+    "build_line": BUILD_DIR,
+    "ready_to_ship": SHIP_DIR,
+}
 
 pipeline_lock = asyncio.Lock()
 active_task: Optional[asyncio.Task[Any]] = None
@@ -35,13 +50,20 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_default_state() -> dict[str, Any]:
+def build_default_state(bridge_connected: bool = False) -> dict[str, Any]:
     return {
         "project_id": None,
         "stage": "idle",
         "manager_location": "lounge",
         "requires_human_approval": False,
         "active_deliverable": "None",
+        "bridge_connected": bridge_connected,
+        "structural_backend_url": get_backend_url(),
+        "qa_summary": {
+            "passed": False,
+            "code_standard": "NSCP 2015 / ACI 318-19",
+            "notes": "No audit executed yet",
+        },
         "quota": {
             "model": "gemini-2.5-pro",
             "tokens_used": 0,
@@ -103,15 +125,29 @@ def load_state_from_disk() -> dict[str, Any]:
     ensure_workspace()
     try:
         with STATE_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except (json.JSONDecodeError, OSError):
-        default_state = build_default_state()
-        save_state_to_disk(default_state)
-        return default_state
+        data = build_default_state()
+        save_state_to_disk(data)
+        return data
+
+    # Ensure newly added bridge keys are always present
+    data.setdefault("bridge_connected", False)
+    data["structural_backend_url"] = get_backend_url()
+    data.setdefault(
+        "qa_summary",
+        {
+            "passed": False,
+            "code_standard": "NSCP 2015 / ACI 318-19",
+            "notes": "No audit executed yet",
+        },
+    )
+    return data
 
 
 def save_state_to_disk(state: dict[str, Any]) -> None:
     state["updated_at"] = utc_now_iso()
+    state["structural_backend_url"] = get_backend_url()
     tmp_path = STATE_FILE.with_suffix(".json.tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
@@ -171,317 +207,87 @@ def sanitize_project_id(raw: str) -> str:
     return cleaned[:48]
 
 
-def _worker_plan_scanner(project_id: str) -> Path:
-    inbox_files = sorted(
-        p.name for p in INBOX_DIR.iterdir() if p.is_file() and p.name != ".gitkeep"
-    )
-    floor_height_m = 3.4
-    walls = [
-        {
-            "wall_id": "W-NORTH",
-            "category": "Exterior Wall",
-            "length_m": 18.0,
-            "height_m": floor_height_m,
-            "gross_area_sqm": round(18.0 * floor_height_m, 2),
-        },
-        {
-            "wall_id": "W-SOUTH",
-            "category": "Exterior Wall",
-            "length_m": 18.0,
-            "height_m": floor_height_m,
-            "gross_area_sqm": round(18.0 * floor_height_m, 2),
-        },
-        {
-            "wall_id": "W-EAST",
-            "category": "Exterior Wall",
-            "length_m": 12.0,
-            "height_m": floor_height_m,
-            "gross_area_sqm": round(12.0 * floor_height_m, 2),
-        },
-        {
-            "wall_id": "W-INT-01",
-            "category": "Interior Partition",
-            "length_m": 14.0,
-            "height_m": floor_height_m,
-            "gross_area_sqm": round(14.0 * floor_height_m, 2),
-        },
+def _parse_float(value: Any, default: float = 0.0) -> float:
+    try:
+        cleaned = str(value).replace(",", "").strip()
+        return round(float(cleaned), 2)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_bom_rows(project_id: str) -> list[dict[str, Any]]:
+    candidates = [
+        BUILD_DIR / f"{project_id}_PNS49_BOM.csv",
+        BUILD_DIR / f"{project_id}_BOQ_Audit.csv",
+        SHIP_DIR / f"{project_id}_PNS49_BOM.csv",
+        SHIP_DIR / f"{project_id}_BOQ_Audit.csv",
     ]
+    csv_path = next((p for p in candidates if p.exists() and p.is_file()), None)
+    if csv_path is None:
+        return []
 
-    openings = [
-        {
-            "id": "D1",
-            "type": "door",
-            "wall_id": "W-NORTH",
-            "width_m": 1.2,
-            "height_m": 2.4,
-            "qty": 2,
-            "area_sqm": round(1.2 * 2.4 * 2, 2),
-        },
-        {
-            "id": "W1",
-            "type": "window",
-            "wall_id": "W-NORTH",
-            "width_m": 1.8,
-            "height_m": 1.5,
-            "qty": 3,
-            "area_sqm": round(1.8 * 1.5 * 3, 2),
-        },
-        {
-            "id": "W2",
-            "type": "window",
-            "wall_id": "W-SOUTH",
-            "width_m": 2.0,
-            "height_m": 1.5,
-            "qty": 4,
-            "area_sqm": round(2.0 * 1.5 * 4, 2),
-        },
-        {
-            "id": "W3",
-            "type": "window",
-            "wall_id": "W-EAST",
-            "width_m": 1.6,
-            "height_m": 1.4,
-            "qty": 2,
-            "area_sqm": round(1.6 * 1.4 * 2, 2),
-        },
-        {
-            "id": "D2",
-            "type": "door",
-            "wall_id": "W-INT-01",
-            "width_m": 0.9,
-            "height_m": 2.1,
-            "qty": 3,
-            "area_sqm": round(0.9 * 2.1 * 3, 2),
-        },
-    ]
-
-    total_gross = round(sum(w["gross_area_sqm"] for w in walls), 2)
-    total_deductions = round(sum(o["area_sqm"] for o in openings), 2)
-    expected_net = round(total_gross - total_deductions, 2)
-
-    payload = {
-        "project_id": project_id,
-        "generated_at": utc_now_iso(),
-        "source_inbox_files": inbox_files,
-        "grid_axes": {
-            "x_axes": ["A", "B", "C", "D"],
-            "y_axes": ["1", "2", "3"],
-            "x_spacings_m": [6.0, 6.0, 6.0],
-            "y_spacings_m": [6.0, 6.0],
-        },
-        "floor_to_floor_height_m": floor_height_m,
-        "walls": walls,
-        "openings": openings,
-        "summary": {
-            "total_gross_wall_area_sqm": total_gross,
-            "total_opening_deduction_sqm": total_deductions,
-            "expected_net_wall_area_sqm": expected_net,
-        },
-    }
-
-    out_path = DESIGN_DIR / f"{project_id}_grids_and_openings.json"
-    with out_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    return out_path
-
-
-def _worker_structural_designer(project_id: str, grids_path: Path) -> Path:
-    with grids_path.open("r", encoding="utf-8") as f:
-        grids_data = json.load(f)
-
-    x_axes = grids_data["grid_axes"]["x_axes"]
-    y_axes = grids_data["grid_axes"]["y_axes"]
-    max_span = max(
-        grids_data["grid_axes"]["x_spacings_m"] + grids_data["grid_axes"]["y_spacings_m"]
-    )
-    story_height = grids_data["floor_to_floor_height_m"]
-
-    payload = {
-        "project_id": project_id,
-        "generated_at": utc_now_iso(),
-        "design_codes": ["NSCP 2015", "ACI 318-19"],
-        "seismic_zone": "Zone 4 (Special Moment Resisting Frame)",
-        "materials": {
-            "fc_prime_mpa": 28.0,
-            "fy_main_rebar_mpa": 415.0,
-            "fy_ties_stirrups_mpa": 275.0,
-            "concrete_cover_mm": {"columns": 40, "beams": 40, "footings": 75},
-        },
-        "grid_reference": {
-            "x_axes": x_axes,
-            "y_axes": y_axes,
-            "governing_span_m": max_span,
-            "floor_to_floor_height_m": story_height,
-        },
-        "member_schedule": {
-            "columns": [
-                {
-                    "mark": "C1",
-                    "locations": "Corner Grids (A1, A3, D1, D3)",
-                    "width_mm": 400,
-                    "depth_mm": 400,
-                    "main_rebar": "8-20mm dia. Grade 60",
-                    "ties": "10mm dia. @ 100mm O.C. (confined), 150mm O.C. (mid)",
-                },
-                {
-                    "mark": "C2",
-                    "locations": "Interior & Perimeter Grids",
-                    "width_mm": 450,
-                    "depth_mm": 450,
-                    "main_rebar": "12-20mm dia. Grade 60",
-                    "ties": "10mm dia. @ 100mm O.C. (confined), 150mm O.C. (mid)",
-                },
-            ],
-            "beams": [
-                {
-                    "mark": "B1",
-                    "span_m": max_span,
-                    "width_mm": 300,
-                    "depth_mm": 500,
-                    "top_rebar": "4-20mm dia. continuous + 2-20mm dia. at supports",
-                    "bottom_rebar": "3-20mm dia. continuous + 2-16mm dia. at midspan",
-                    "stirrups": "10mm dia. @ 100mm (2h from face), 150mm midspan",
-                },
-                {
-                    "mark": "TB1",
-                    "span_m": max_span,
-                    "width_mm": 250,
-                    "depth_mm": 400,
-                    "top_rebar": "3-16mm dia. continuous",
-                    "bottom_rebar": "3-16mm dia. continuous",
-                    "stirrups": "10mm dia. @ 125mm O.C.",
-                },
-            ],
-            "footings": [
-                {
-                    "mark": "F1",
-                    "column_mark": "C1",
-                    "length_mm": 2000,
-                    "width_mm": 2000,
-                    "thickness_mm": 450,
-                    "bottom_rebar_both_ways": "11-16mm dia. @ 175mm O.C. B.W.",
-                },
-                {
-                    "mark": "F2",
-                    "column_mark": "C2",
-                    "length_mm": 2400,
-                    "width_mm": 2400,
-                    "thickness_mm": 500,
-                    "bottom_rebar_both_ways": "13-16mm dia. @ 175mm O.C. B.W.",
-                },
-            ],
-        },
-    }
-
-    out_path = DESIGN_DIR / f"{project_id}_structural_schedule.json"
-    with out_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    return out_path
-
-
-def _worker_boq_estimator(
-    project_id: str, grids_path: Path, simulate_qa_error: bool
-) -> Path:
-    with grids_path.open("r", encoding="utf-8") as f:
-        grids_data = json.load(f)
-
-    deductions_by_wall: dict[str, float] = {}
-    for opening in grids_data["openings"]:
-        wid = opening["wall_id"]
-        deductions_by_wall[wid] = round(
-            deductions_by_wall.get(wid, 0.0) + float(opening["area_sqm"]), 2
-        )
-
-    out_path = BUILD_DIR / f"{project_id}_BOQ_Audit.csv"
-    fieldnames = [
-        "Item_Code",
-        "Wall_ID",
-        "Description",
-        "Gross_Area_sqm",
-        "Deductions_sqm",
-        "Net_Area_sqm",
-        "Unit_Rate_PHP",
-        "Total_Cost_PHP",
-    ]
-
-    with out_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for idx, wall in enumerate(grids_data["walls"], start=1):
-            gross = round(float(wall["gross_area_sqm"]), 2)
-            deduction = (
-                0.0
-                if simulate_qa_error
-                else round(float(deductions_by_wall.get(wall["wall_id"], 0.0)), 2)
-            )
-            net = round(gross - deduction, 2)
-            unit_rate = 425.00 if wall["category"] == "Exterior Wall" else 360.00
-            total_cost = round(net * unit_rate, 2)
-            writer.writerow(
-                {
-                    "Item_Code": f"PNT-{idx:02d}",
-                    "Wall_ID": wall["wall_id"],
-                    "Description": f"{wall['category']} Architectural Paint Finish",
-                    "Gross_Area_sqm": f"{gross:.2f}",
-                    "Deductions_sqm": f"{deduction:.2f}",
-                    "Net_Area_sqm": f"{net:.2f}",
-                    "Unit_Rate_PHP": f"{unit_rate:.2f}",
-                    "Total_Cost_PHP": f"{total_cost:.2f}",
-                }
-            )
-
-    return out_path
-
-
-def _worker_qa_inspector(boq_path: Path) -> tuple[bool, str]:
-    if not boq_path.exists():
-        return False, f"Missing BOQ audit file: {boq_path.name}"
-
-    total_gross = 0.0
-    total_deductions = 0.0
-    total_net = 0.0
-    row_count = 0
-
-    with boq_path.open("r", encoding="utf-8", newline="") as f:
+    rows: list[dict[str, Any]] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
-        for row in reader:
-            row_count += 1
-            gross = float(row["Gross_Area_sqm"])
-            deductions = float(row["Deductions_sqm"])
-            net = float(row["Net_Area_sqm"])
-            total_gross += gross
-            total_deductions += deductions
-            total_net += net
-
-            if deductions <= 0.0:
-                return (
-                    False,
-                    f"QA FAIL on {row['Wall_ID']}: Deductions_sqm={deductions:.2f} (door/window openings omitted)",
+        for idx, row in enumerate(reader, start=1):
+            if "Gross_Area_sqm" in row and "Net_Area_sqm" in row:
+                rows.append(
+                    {
+                        "item": row.get("Item_Code") or f"ITEM-{idx:02d}",
+                        "description": f"{row.get('Wall_ID', '')} — {row.get('Description', '')}".strip(" —"),
+                        "qty": _parse_float(row.get("Net_Area_sqm")),
+                        "unit": "sqm",
+                        "total": _parse_float(row.get("Total_Cost_PHP")),
+                    }
                 )
-            if abs((gross - deductions) - net) > 0.01:
-                return (
-                    False,
-                    f"QA FAIL on {row['Wall_ID']}: Gross ({gross:.2f}) - Deductions ({deductions:.2f}) != Net ({net:.2f})",
+            else:
+                # Handle PNS 49 / structural_ai_office_starter BOM CSV headers flexibly
+                lower_map = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+                item = (
+                    lower_map.get("item_no")
+                    or lower_map.get("item")
+                    or lower_map.get("item_code")
+                    or f"BOM-{idx:02d}"
                 )
-
-    if row_count == 0:
-        return False, "QA FAIL: BOQ CSV contains no line items"
-
-    if total_deductions <= 0.0 or abs((total_gross - total_deductions) - total_net) > 0.02:
-        return (
-            False,
-            f"QA FAIL: Aggregate math mismatch (Gross={total_gross:.2f}, Deductions={total_deductions:.2f}, Net={total_net:.2f})",
-        )
-
-    return (
-        True,
-        f"QA PASS: Verified {row_count} wall items (Gross={total_gross:.2f} sqm, Deductions={total_deductions:.2f} sqm, Net={total_net:.2f} sqm)",
-    )
+                desc = (
+                    lower_map.get("description")
+                    or lower_map.get("element_group")
+                    or lower_map.get("material")
+                    or "Structural Line Item"
+                )
+                qty = _parse_float(
+                    lower_map.get("quantity")
+                    or lower_map.get("qty")
+                    or lower_map.get("total_weight_kg")
+                    or lower_map.get("gross_volume_m3")
+                    or 0.0
+                )
+                unit = lower_map.get("unit") or "lot"
+                total = _parse_float(
+                    lower_map.get("total_cost_php")
+                    or lower_map.get("total")
+                    or lower_map.get("amount_php")
+                    or 0.0
+                )
+                if str(item).strip() or str(desc).strip():
+                    rows.append(
+                        {
+                            "item": str(item).strip(),
+                            "description": str(desc).strip(),
+                            "qty": qty,
+                            "unit": str(unit).strip(),
+                            "total": total,
+                        }
+                    )
+    return rows
 
 
 async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None:
     try:
+        bridge_connected = await probe_backend()
         state = load_state_from_disk()
+        state["bridge_connected"] = bridge_connected
+        state["structural_backend_url"] = get_backend_url()
         state["project_id"] = project_id
         state["stage"] = "design"
         state["manager_location"] = "design_studio"
@@ -495,10 +301,11 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
                 agent["status"] = "idle"
                 agent["task"] = "Queued for pipeline handoff"
 
+        mode_label = "LIVE BRIDGE" if bridge_connected else "OFFLINE FALLBACK"
         append_log(
             state,
             "manager",
-            f"Started pipeline for {project_id} (simulate_qa_error={simulate_qa_error})",
+            f"Started pipeline for {project_id} ({mode_label}, simulate_qa_error={simulate_qa_error})",
             "info",
         )
         await commit_and_broadcast(state)
@@ -512,13 +319,14 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
-        grids_path = _worker_plan_scanner(project_id)
+        scan_res = await run_plan_scanner(project_id, INBOX_DIR, DESIGN_DIR, bridge_connected)
+        grids_path: Path = scan_res["grids_path"]
         state["quota"]["tokens_used"] += 1850
         state["quota"]["requests_used"] += 1
         state["agents"]["plan_scanner"]["status"] = "done"
-        state["agents"]["plan_scanner"]["task"] = f"Generated {grids_path.name}"
-        state["active_deliverable"] = grids_path.name
-        append_log(state, "plan_scanner", f"Wrote 01_design_studio/{grids_path.name}", "success")
+        state["agents"]["plan_scanner"]["task"] = f"Generated {', '.join(scan_res['artifacts'])}"
+        state["active_deliverable"] = scan_res["artifacts"][-1]
+        append_log(state, "plan_scanner", scan_res["note"], "success")
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
@@ -529,24 +337,21 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
         append_log(
             state,
             "structural_designer",
-            f"Running NSCP 2015 / ACI 318-19 member sizing from {grids_path.name}",
+            f"Running NSCP 2015 / ACI 318-19 design from {grids_path.name}",
             "info",
         )
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
-        struct_path = _worker_structural_designer(project_id, grids_path)
+        design_res = await run_structural_designer(
+            project_id, DESIGN_DIR, grids_path, bridge_connected
+        )
         state["quota"]["tokens_used"] += 2420
         state["quota"]["requests_used"] += 1
         state["agents"]["structural_designer"]["status"] = "done"
-        state["agents"]["structural_designer"]["task"] = f"Issued {struct_path.name}"
-        state["active_deliverable"] = struct_path.name
-        append_log(
-            state,
-            "structural_designer",
-            f"Wrote 01_design_studio/{struct_path.name}",
-            "success",
-        )
+        state["agents"]["structural_designer"]["task"] = f"Issued {', '.join(design_res['artifacts'])}"
+        state["active_deliverable"] = design_res["artifacts"][-1]
+        append_log(state, "structural_designer", design_res["note"], "success")
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
@@ -563,33 +368,53 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
         state["agents"]["boq_estimator"]["task"] = (
             "Computing BOQ takeoff (QA fault injected)"
             if simulate_qa_error
-            else "Computing BOQ takeoff & opening deductions"
+            else "Computing PNS 49 BOM / BOQ & CAD deliverables"
         )
-        state["active_deliverable"] = f"{project_id}_BOQ_Audit.csv (estimating...)"
-        append_log(state, "boq_estimator", f"Generating BOQ audit sheet for {project_id}", "info")
+        state["active_deliverable"] = (
+            f"{project_id}_PNS49_BOM.csv (estimating...)"
+            if bridge_connected
+            else f"{project_id}_BOQ_Audit.csv (estimating...)"
+        )
+        append_log(state, "boq_estimator", f"Generating BOM/BOQ deliverables for {project_id}", "info")
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
-        boq_path = _worker_boq_estimator(project_id, grids_path, simulate_qa_error)
+        boq_res = await run_boq_estimator(
+            project_id,
+            DESIGN_DIR,
+            BUILD_DIR,
+            grids_path,
+            simulate_qa_error,
+            bridge_connected,
+        )
+        boq_path: Path = boq_res["boq_path"]
         state["quota"]["tokens_used"] += 1960
         state["quota"]["requests_used"] += 1
         state["agents"]["boq_estimator"]["status"] = "done"
-        state["agents"]["boq_estimator"]["task"] = f"Generated {boq_path.name}"
+        state["agents"]["boq_estimator"]["task"] = f"Generated {', '.join(boq_res['artifacts'])}"
         state["active_deliverable"] = boq_path.name
-        append_log(state, "boq_estimator", f"Wrote 02_build_line/{boq_path.name}", "success")
+        append_log(state, "boq_estimator", boq_res["note"], "success")
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
         # Zone 2B: QA Inspector
         state["agents"]["qa_inspector"]["status"] = "working"
-        state["agents"]["qa_inspector"]["task"] = f"Auditing {boq_path.name} math & deductions"
+        state["agents"]["qa_inspector"]["task"] = f"Auditing {boq_path.name} & NSCP 2015 checks"
         append_log(state, "qa_inspector", f"Auditing 02_build_line/{boq_path.name}", "info")
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
-        passed, qa_message = _worker_qa_inspector(boq_path)
+        passed, qa_message, qa_summary = await run_qa_inspector(
+            project_id,
+            DESIGN_DIR,
+            BUILD_DIR,
+            boq_path,
+            simulate_qa_error,
+            bridge_connected,
+        )
         state["quota"]["tokens_used"] += 1120
         state["quota"]["requests_used"] += 1
+        state["qa_summary"] = qa_summary
 
         if not passed:
             state["stage"] = "qa_blocked"
@@ -610,12 +435,15 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
         # Zone 3: Manager returns to Lounge for Human Approval
+        total_files = len(list(DESIGN_DIR.glob(f"{project_id}*"))) + len(
+            list(BUILD_DIR.glob(f"{project_id}*"))
+        )
         state["stage"] = "awaiting_approval"
         state["manager_location"] = "lounge"
         state["requires_human_approval"] = True
         state["agents"]["manager"]["status"] = "waiting"
         state["agents"]["manager"]["task"] = f"Awaiting human approval to ship {project_id}"
-        state["active_deliverable"] = f"{project_id} Deliverable Package (3 files ready)"
+        state["active_deliverable"] = f"{project_id} Deliverable Package ({total_files} files ready)"
         append_log(
             state,
             "manager",
@@ -648,6 +476,11 @@ class ResetRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_workspace()
+    connected = await probe_backend()
+    state = load_state_from_disk()
+    state["bridge_connected"] = connected
+    state["structural_backend_url"] = get_backend_url()
+    save_state_to_disk(state)
     yield
 
 
@@ -666,6 +499,63 @@ async def serve_dashboard() -> FileResponse:
 @app.get("/api/state")
 async def get_state() -> dict[str, Any]:
     return load_state_from_disk()
+
+
+@app.get("/api/deliverables/{project_id}")
+async def get_deliverables(project_id: str) -> dict[str, Any]:
+    if Path(project_id).name != project_id or ".." in project_id:
+        raise HTTPException(status_code=400, detail="Invalid project_id")
+
+    state = load_state_from_disk()
+    artifacts: list[dict[str, str]] = []
+    for zone_key in ("design_studio", "build_line", "ready_to_ship"):
+        folder = ZONE_MAP[zone_key]
+        if not folder.exists():
+            continue
+        for item in sorted(folder.glob(f"{project_id}*")):
+            if item.is_file() and item.name != ".gitkeep":
+                artifacts.append(
+                    {
+                        "zone": zone_key,
+                        "filename": item.name,
+                        "download_url": f"/api/files/{zone_key}/{item.name}",
+                    }
+                )
+
+    qa_summary = state.get("qa_summary") or {
+        "passed": state.get("stage") in {"awaiting_approval", "shipped"},
+        "code_standard": "NSCP 2015 / ACI 318-19",
+        "notes": state.get("agents", {}).get("qa_inspector", {}).get("task", ""),
+    }
+
+    return {
+        "project_id": project_id,
+        "stage": state.get("stage", "idle"),
+        "qa_summary": qa_summary,
+        "bom_rows": _extract_bom_rows(project_id),
+        "artifacts": artifacts,
+    }
+
+
+@app.get("/api/files/{zone}/{filename}")
+async def download_deliverable_file(zone: str, filename: str) -> FileResponse:
+    if zone not in ZONE_MAP:
+        raise HTTPException(status_code=400, detail=f"Invalid workspace zone: {zone}")
+    if (
+        not filename
+        or Path(filename).name != filename
+        or ".." in filename
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filename (path traversal blocked)")
+
+    target_dir = ZONE_MAP[zone].resolve()
+    file_path = (target_dir / filename).resolve()
+    if file_path.parent != target_dir or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Deliverable file not found")
+
+    return FileResponse(path=file_path, filename=filename)
 
 
 @app.post("/api/run")
@@ -776,7 +666,8 @@ async def reset_workspace(req: Optional[ResetRequest] = None) -> dict[str, Any]:
                             item.unlink()
                         elif item.is_dir():
                             shutil.rmtree(item)
-        fresh_state = build_default_state()
+        connected = await probe_backend()
+        fresh_state = build_default_state(bridge_connected=connected)
         append_log(fresh_state, "manager", "Workspace reset to idle standby", "info")
         await commit_and_broadcast(fresh_state)
     return {"status": "reset", "cleared_files": clear_files}
@@ -795,3 +686,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         ws_manager.disconnect(websocket)
     except Exception:
         ws_manager.disconnect(websocket)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("server:app", host="127.0.0.1", port=8010, reload=False)

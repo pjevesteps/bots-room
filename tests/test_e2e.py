@@ -5,22 +5,30 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
+from fastapi import FastAPI, File, UploadFile
+from fastapi.responses import PlainTextResponse, Response
 from playwright.sync_api import expect, sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BASE_URL = "http://127.0.0.1:8765"
 
 
-def poll_until_stage(target_stage: str, timeout: float = 10.0) -> dict[str, Any]:
+def poll_until_stage(
+    target_stage: str,
+    base_url: str = BASE_URL,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last_state: dict[str, Any] = {}
-    with httpx.Client(base_url=BASE_URL, timeout=5.0) as client:
+    with httpx.Client(base_url=base_url, timeout=5.0) as client:
         while time.monotonic() < deadline:
             resp = client.get("/api/state")
             resp.raise_for_status()
@@ -33,12 +41,15 @@ def poll_until_stage(target_stage: str, timeout: float = 10.0) -> dict[str, Any]
     )
 
 
-@pytest.fixture(scope="session")
-def server_data_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    data_dir = tmp_path_factory.mktemp("bots_room_e2e")
+def _start_bots_room_server(
+    data_dir: Path,
+    port: int,
+    structural_backend_url: str,
+) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     env["BOTS_ROOM_DATA_DIR"] = str(data_dir)
     env["PIPELINE_STEP_DELAY"] = "0.05"
+    env["STRUCTURAL_BACKEND_URL"] = structural_backend_url
 
     proc = subprocess.Popen(
         [
@@ -49,7 +60,7 @@ def server_data_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "--host",
             "127.0.0.1",
             "--port",
-            "8765",
+            str(port),
         ],
         cwd=str(REPO_ROOT),
         env=env,
@@ -57,25 +68,33 @@ def server_data_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         stderr=subprocess.DEVNULL,
     )
 
+    base_url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + 15.0
-    ready = False
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"uvicorn exited prematurely with code {proc.returncode}")
+            raise RuntimeError(f"uvicorn on :{port} exited prematurely with code {proc.returncode}")
         try:
-            resp = httpx.get(f"{BASE_URL}/api/state", timeout=1.0)
+            resp = httpx.get(f"{base_url}/api/state", timeout=1.0)
             if resp.status_code == 200:
-                ready = True
-                break
+                return proc
         except httpx.HTTPError:
             pass
         time.sleep(0.1)
 
-    if not ready:
-        proc.terminate()
-        proc.wait(timeout=5)
-        raise RuntimeError("Timed out waiting for uvicorn server on 127.0.0.1:8765")
+    proc.terminate()
+    proc.wait(timeout=5)
+    raise RuntimeError(f"Timed out waiting for uvicorn server on {base_url}")
 
+
+@pytest.fixture(scope="session")
+def server_data_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    data_dir = tmp_path_factory.mktemp("bots_room_e2e")
+    # Point to a closed port so baseline tests deterministically verify standalone fallback mode
+    proc = _start_bots_room_server(
+        data_dir=data_dir,
+        port=8765,
+        structural_backend_url="http://127.0.0.1:19999",
+    )
     try:
         yield data_dir
     finally:
@@ -106,6 +125,7 @@ def test_happy_path_pipeline_and_disk_artifacts(server_data_dir: Path) -> None:
     assert state["project_id"] == "E2E-PASS-01"
     assert state["requires_human_approval"] is True
     assert state["manager_location"] == "lounge"
+    assert state["bridge_connected"] is False
 
     grids_file = server_data_dir / "01_design_studio" / "E2E-PASS-01_grids_and_openings.json"
     struct_file = server_data_dir / "01_design_studio" / "E2E-PASS-01_structural_schedule.json"
@@ -198,6 +218,235 @@ def test_browser_ui_and_websocket_sync(server_data_dir: Path) -> None:
             expect(page.locator("#btn-approve")).to_be_enabled(timeout=10000)
 
             page.locator("#btn-approve").click()
+            expect(page.locator("#stage-badge")).to_have_text("SHIPPED", timeout=5000)
+        finally:
+            browser.close()
+
+
+def test_deliverables_endpoint_and_file_download(server_data_dir: Path) -> None:
+    resp = httpx.post(
+        f"{BASE_URL}/api/run",
+        json={"project_id": "E2E-DELIV-01", "simulate_qa_error": False},
+        timeout=5.0,
+    )
+    assert resp.status_code == 200
+    poll_until_stage("awaiting_approval")
+
+    deliv_resp = httpx.get(f"{BASE_URL}/api/deliverables/E2E-DELIV-01", timeout=5.0)
+    assert deliv_resp.status_code == 200
+    payload = deliv_resp.json()
+    assert payload["project_id"] == "E2E-DELIV-01"
+    assert payload["qa_summary"]["passed"] is True
+    assert "NSCP 2015" in payload["qa_summary"]["code_standard"]
+    assert len(payload["bom_rows"]) > 0
+    assert {"item", "description", "qty", "unit", "total"}.issubset(payload["bom_rows"][0].keys())
+    assert len(payload["artifacts"]) >= 3
+
+    first_url = payload["artifacts"][0]["download_url"]
+    dl_resp = httpx.get(f"{BASE_URL}{first_url}", timeout=5.0)
+    assert dl_resp.status_code == 200
+    assert len(dl_resp.content) > 0
+
+    # Path traversal must be rejected with 400 or 404
+    trav_encoded = httpx.get(f"{BASE_URL}/api/files/design_studio/..%2Fserver.py", timeout=5.0)
+    assert trav_encoded.status_code in (400, 404)
+    trav_raw = httpx.get(f"{BASE_URL}/api/files/design_studio/../server.py", timeout=5.0)
+    assert trav_raw.status_code in (400, 404)
+
+
+def _build_mock_structural_app() -> FastAPI:
+    mock_app = FastAPI(title="Mock Structural AI Office")
+    projects: dict[str, dict[str, Any]] = {}
+
+    @mock_app.get("/api/health")
+    def health():
+        return {"status": "ok", "version": "mock-0.1"}
+
+    @mock_app.post("/api/projects")
+    def create_project(payload: dict[str, Any]):
+        pid = payload["project_info"]["project_id"]
+        projects[pid] = payload
+        return {"saved": True, "project_id": pid}
+
+    @mock_app.get("/api/projects/{project_id}")
+    def get_project(project_id: str):
+        if project_id not in projects:
+            return Response(status_code=404)
+        return projects[project_id]
+
+    @mock_app.post("/api/projects/{project_id}/pdf-imports")
+    async def upload_pdf(project_id: str, file: UploadFile = File(...)):
+        await file.read()
+        return {"doc_id": "doc-mock-01", "filename": file.filename}
+
+    @mock_app.post("/api/projects/{project_id}/geometry/generate")
+    def gen_geom(project_id: str):
+        return {"generated_at": "2026-01-01T00:00:00Z", "nodes": [], "members": []}
+
+    @mock_app.post("/api/projects/{project_id}/sizing/auto-size")
+    def auto_size(project_id: str):
+        return {"generated_at": "2026-01-01T00:00:00Z", "sections": []}
+
+    @mock_app.post("/api/projects/{project_id}/loads/generate")
+    def gen_loads(project_id: str):
+        return {"generated_at": "2026-01-01T00:00:00Z"}
+
+    def _passing_analysis() -> dict[str, Any]:
+        return {
+            "generated_at": "2026-01-01T00:00:00Z",
+            "source": "internal_dsm",
+            "beam_designs": [{"member_id": 1, "status": "PASS", "governing_dcr": 0.72}],
+            "column_designs": [{"member_id": 2, "status": "PASS", "governing_dcr": 0.65}],
+            "footing_designs": [{"footing_tag": "F1", "status": "PASS", "governing_dcr": 0.58}],
+            "story_drifts": [{"story": "2F", "status": "PASS"}],
+            "footing_clashes": [],
+            "smrf_joint_checks": [
+                {
+                    "joint_node_id": 5,
+                    "floor_level": "2F",
+                    "scwb_ratio": 1.45,
+                    "scwb_status": "PASS",
+                    "joint_shear_status": "PASS",
+                }
+            ],
+        }
+
+    @mock_app.post("/api/projects/{project_id}/design/run")
+    def run_design(project_id: str):
+        return _passing_analysis()
+
+    @mock_app.post("/api/projects/{project_id}/design/auto-resolve")
+    def auto_resolve(project_id: str, payload: dict[str, Any] | None = None):
+        return {
+            "converged": True,
+            "iterations_run": 1,
+            "history": [],
+            "analysis_design": _passing_analysis(),
+        }
+
+    @mock_app.post("/api/projects/{project_id}/cad/generate")
+    def gen_cad(project_id: str):
+        return {"generated_at": "2026-01-01T00:00:00Z", "sheets": [{"sheet_no": "S-1"}]}
+
+    @mock_app.get("/api/projects/{project_id}/cad/download/dxf")
+    def dl_dxf(project_id: str):
+        return Response(content=b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n", media_type="application/dxf")
+
+    @mock_app.get("/api/projects/{project_id}/cad/download/pdf")
+    def dl_cad_pdf(project_id: str):
+        return Response(content=b"%PDF-1.4\n% Mock CAD Plans\n%%EOF\n", media_type="application/pdf")
+
+    @mock_app.post("/api/projects/{project_id}/reports/generate")
+    def gen_report(project_id: str):
+        return {"generated_at": "2026-01-01T00:00:00Z", "bom": {"grand_total_cost_php": 1250000.0}}
+
+    @mock_app.get("/api/projects/{project_id}/reports/download/bom-csv")
+    def dl_bom_csv(project_id: str):
+        csv_body = (
+            "Item_No,Description,Quantity,Unit,Unit_Cost_PHP,Material_Cost_PHP,Labor_Cost_PHP,Total_Cost_PHP\n"
+            "1.01,Structural Concrete (fc'=28 MPa),48.50,m3,6500.00,315250.00,110337.50,425587.50\n"
+            "1.02,Deformed Reinforcing Steel Bars (PNS 49 Grade 60),6420.00,kg,52.00,333840.00,116844.00,450684.00\n"
+        )
+        return PlainTextResponse(content=csv_body, media_type="text/csv")
+
+    @mock_app.get("/api/projects/{project_id}/reports/download/pdf")
+    def dl_rep_pdf(project_id: str):
+        return Response(content=b"%PDF-1.4\n% Mock NBCP Report\n%%EOF\n", media_type="application/pdf")
+
+    @mock_app.get("/api/projects/{project_id}/reports/download/docx")
+    def dl_rep_docx(project_id: str):
+        return Response(
+            content=b"PK\x03\x04MockDocxPayload",
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+
+    return mock_app
+
+
+def test_live_structural_bridge_with_mock_backend(tmp_path: Path) -> None:
+    mock_app = _build_mock_structural_app()
+    config = uvicorn.Config(mock_app, host="127.0.0.1", port=8766, log_level="error")
+    mock_server = uvicorn.Server(config)
+    thread = threading.Thread(target=mock_server.run, daemon=True)
+    thread.start()
+
+    # Wait for mock backend on :8766
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            r = httpx.get("http://127.0.0.1:8766/api/health", timeout=1.0)
+            if r.status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.05)
+
+    bridge_data_dir = tmp_path / "bridge_e2e"
+    bridge_proc = _start_bots_room_server(
+        data_dir=bridge_data_dir,
+        port=8767,
+        structural_backend_url="http://127.0.0.1:8766",
+    )
+    bridge_url = "http://127.0.0.1:8767"
+
+    try:
+        init_state = httpx.get(f"{bridge_url}/api/state", timeout=5.0).json()
+        assert init_state["bridge_connected"] is True
+        assert init_state["structural_backend_url"] == "http://127.0.0.1:8766"
+
+        run_resp = httpx.post(
+            f"{bridge_url}/api/run",
+            json={"project_id": "BRIDGE-01", "simulate_qa_error": False},
+            timeout=5.0,
+        )
+        assert run_resp.status_code == 200
+
+        state = poll_until_stage("awaiting_approval", base_url=bridge_url)
+        assert state["bridge_connected"] is True
+        assert state["requires_human_approval"] is True
+
+        assert (bridge_data_dir / "01_design_studio" / "BRIDGE-01_ProjectState.json").exists()
+        assert (bridge_data_dir / "01_design_studio" / "BRIDGE-01_AnalysisDesignState.json").exists()
+        assert (bridge_data_dir / "02_build_line" / "BRIDGE-01_PNS49_BOM.csv").exists()
+        assert (bridge_data_dir / "02_build_line" / "BRIDGE-01_Structural_Plans.dxf").exists()
+        assert (bridge_data_dir / "02_build_line" / "BRIDGE-01_NBCP_Report.pdf").exists()
+        assert (bridge_data_dir / "02_build_line" / "BRIDGE-01_NBCP_Report.docx").exists()
+
+        approve_resp = httpx.post(f"{bridge_url}/api/approve", timeout=5.0)
+        assert approve_resp.status_code == 200
+        shipped_state = httpx.get(f"{bridge_url}/api/state", timeout=5.0).json()
+        assert shipped_state["stage"] == "shipped"
+        assert (bridge_data_dir / "03_ready_to_ship" / "BRIDGE-01_PNS49_BOM.csv").exists()
+    finally:
+        bridge_proc.terminate()
+        try:
+            bridge_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            bridge_proc.kill()
+            bridge_proc.wait(timeout=5)
+        mock_server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_lounge_review_modal_in_playwright(server_data_dir: Path) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        try:
+            page.goto(BASE_URL, wait_until="domcontentloaded")
+            expect(page.locator("#ws-status")).to_have_text("LIVE WS", timeout=5000)
+            expect(page.locator("#bridge-status")).to_have_text("BRIDGE: FALLBACK", timeout=5000)
+
+            page.locator("#btn-run").click()
+            expect(page.locator("#btn-approve")).to_be_enabled(timeout=10000)
+
+            page.locator("#btn-inspect").click()
+            expect(page.locator("#review-modal")).to_have_class("modal-backdrop open", timeout=5000)
+            expect(page.locator("#review-modal .bom-table tbody tr").first).to_be_visible(timeout=5000)
+            expect(page.locator("#review-modal .artifact-link").first).to_be_visible(timeout=5000)
+            expect(page.locator("#btn-modal-approve")).to_be_enabled(timeout=5000)
+
+            page.locator("#btn-modal-approve").click()
             expect(page.locator("#stage-badge")).to_have_text("SHIPPED", timeout=5000)
         finally:
             browser.close()

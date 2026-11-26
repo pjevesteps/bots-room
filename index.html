@@ -449,6 +449,107 @@
       background: linear-gradient(90deg, #38d399, #4ecdc4);
       transition: width 0.3s ease;
     }
+
+    /* Executive Review Modal */
+    .review-modal-box {
+      max-width: 720px;
+      max-height: 86vh;
+      overflow-y: auto;
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 0 2px #0b0e14, 0 24px 60px rgba(0, 0, 0, 0.72);
+    }
+
+    .qa-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .qa-pill.pass { color: var(--ok); border-color: rgba(56,211,153,0.55); background: rgba(56,211,153,0.12); }
+    .qa-pill.fail { color: var(--err); border-color: rgba(248,113,113,0.55); background: rgba(248,113,113,0.14); }
+
+    .bom-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11px;
+      margin: 8px 0 14px;
+      background: #0d1118;
+      border: 1px solid var(--border);
+    }
+    .bom-table th, .bom-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    .bom-table th {
+      color: var(--accent);
+      background: #141b27;
+      text-transform: uppercase;
+      font-size: 10px;
+    }
+    .bom-table td.num, .bom-table th.num { text-align: right; }
+
+    .artifact-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 8px;
+      margin: 8px 0 14px;
+    }
+    .artifact-link {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: #93c5fd;
+      text-decoration: none;
+      font-family: var(--mono);
+      font-size: 11px;
+      word-break: break-all;
+    }
+    .artifact-link:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .artifact-zone {
+      font-size: 9px;
+      color: var(--muted);
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .review-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      margin-top: 8px;
+    }
+
+    #btn-inspect {
+      background: #1e3a5f;
+      border-color: #38bdf8;
+      color: #e0f2fe;
+    }
+    #btn-inspect:hover:not(:disabled) { background: #264c7d; }
+
+    #btn-modal-approve {
+      background: #065f46;
+      border-color: #10b981;
+      color: #d1fae5;
+    }
+    #btn-modal-approve:hover:not(:disabled) { background: #047857; }
   </style>
 </head>
 <body>
@@ -463,12 +564,14 @@
 
     <div class="status-bar">
       <span id="ws-status" class="badge offline">OFFLINE SIM</span>
+      <span id="bridge-status" class="badge offline">BRIDGE: FALLBACK</span>
       <span id="stage-badge" class="badge stage-idle">IDLE</span>
     </div>
 
     <div class="controls">
       <button id="btn-run" type="button">▶ Run Pipeline</button>
       <button id="btn-qa-error" type="button">⚠ Inject QA Error</button>
+      <button id="btn-inspect" type="button">📋 Inspect Package</button>
       <button id="btn-approve" type="button" disabled>✓ Approve Deliverable</button>
       <button id="btn-reset" type="button">↺ Reset</button>
       <button id="btn-sound" type="button">🔇 Sound: OFF</button>
@@ -529,6 +632,21 @@
         <button id="modal-close" type="button">✕ Close</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="review-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box review-modal-box">
+      <div class="modal-head">
+        <h3 id="review-modal-title">📋 Executive Package Review</h3>
+        <button id="review-modal-close" type="button">✕ Close</button>
+      </div>
+      <div id="review-modal-body" class="modal-body">
+        <p style="color:var(--muted);">Loading deliverable package...</p>
+      </div>
+      <div class="review-footer">
+        <button id="btn-modal-approve" type="button" disabled>✓ Approve &amp; Ship to 03_ready_to_ship/</button>
+      </div>
     </div>
   </div>
 
@@ -631,9 +749,11 @@
       const wrapperEl = document.getElementById("canvas-wrapper");
       const tooltipEl = document.getElementById("canvas-tooltip");
       const wsStatusEl = document.getElementById("ws-status");
+      const bridgeStatusEl = document.getElementById("bridge-status");
       const stageBadgeEl = document.getElementById("stage-badge");
       const btnRun = document.getElementById("btn-run");
       const btnQaError = document.getElementById("btn-qa-error");
+      const btnInspect = document.getElementById("btn-inspect");
       const btnApprove = document.getElementById("btn-approve");
       const btnReset = document.getElementById("btn-reset");
       const btnSound = document.getElementById("btn-sound");
@@ -647,6 +767,12 @@
       const modalTitle = document.getElementById("modal-title");
       const modalBody = document.getElementById("modal-body");
       const modalClose = document.getElementById("modal-close");
+
+      const reviewModal = document.getElementById("review-modal");
+      const reviewModalTitle = document.getElementById("review-modal-title");
+      const reviewModalBody = document.getElementById("review-modal-body");
+      const reviewModalClose = document.getElementById("review-modal-close");
+      const btnModalApprove = document.getElementById("btn-modal-approve");
 
       // Safe Web Audio chiptune synthesizer
       function playTone(freq, duration = 0.09, type = "square", gainVal = 0.05) {
@@ -708,7 +834,13 @@
         stageBadgeEl.textContent = stage.toUpperCase();
         stageBadgeEl.className = `badge stage-${stage}`;
 
-        btnApprove.disabled = appState.requires_human_approval !== true;
+        const isBridgeLive = appState.bridge_connected === true;
+        bridgeStatusEl.textContent = isBridgeLive ? "BRIDGE: LIVE" : "BRIDGE: FALLBACK";
+        bridgeStatusEl.className = "badge " + (isBridgeLive ? "live" : "offline");
+
+        const canApprove = appState.requires_human_approval === true;
+        btnApprove.disabled = !canApprove;
+        btnModalApprove.disabled = !canApprove;
 
         deliverableLabelEl.textContent = appState.active_deliverable || "None";
         projectLabelEl.textContent = appState.project_id ? appState.project_id : "NO PROJECT";
@@ -1019,10 +1151,108 @@
         modalBackdrop.classList.remove("open");
       }
 
+      function closeReviewModal() {
+        reviewModal.classList.remove("open");
+      }
+
+      async function openReviewModal() {
+        playTone(680, 0.06, "triangle");
+        const projectId = appState.project_id;
+        reviewModalTitle.textContent = projectId
+          ? `📋 Executive Package Review — ${projectId}`
+          : "📋 Executive Package Review";
+        btnModalApprove.disabled = appState.requires_human_approval !== true;
+        reviewModal.classList.add("open");
+
+        if (!projectId) {
+          reviewModalBody.innerHTML = `<p style="color:var(--muted);">No active project yet. Click <strong>Run Pipeline</strong> or drop a floor plan to generate deliverables.</p>`;
+          return;
+        }
+
+        if (!wsConnected) {
+          reviewModalBody.innerHTML = `
+            <div class="qa-pill ${appState.stage === "qa_blocked" ? "fail" : "pass"}">
+              NSCP 2015 / ACI 318-19 · ${appState.stage === "qa_blocked" ? "QA BLOCKED" : "OFFLINE SIM PASS"}
+            </div>
+            <p style="color:var(--muted);">Running in offline simulation mode. Connect to the FastAPI server to inspect live BOM rows and download disk deliverables.</p>
+          `;
+          return;
+        }
+
+        reviewModalBody.innerHTML = `<p style="color:var(--muted);">Fetching deliverables for <code>${escapeHtml(projectId)}</code>...</p>`;
+        try {
+          const res = await fetch(`/api/deliverables/${encodeURIComponent(projectId)}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          const qa = data.qa_summary || { passed: false, code_standard: "NSCP 2015 / ACI 318-19", notes: "" };
+          const bomRows = Array.isArray(data.bom_rows) ? data.bom_rows : [];
+          const artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
+
+          const grandTotal = bomRows.reduce((acc, r) => acc + (Number(r.total) || 0), 0);
+          const bomHtml = bomRows.length
+            ? `
+              <table class="bom-table">
+                <thead>
+                  <tr>
+                    <th>Item</th>
+                    <th>Description</th>
+                    <th class="num">Qty</th>
+                    <th>Unit</th>
+                    <th class="num">Total (PHP)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${bomRows.map((r) => `
+                    <tr>
+                      <td>${escapeHtml(r.item)}</td>
+                      <td>${escapeHtml(r.description)}</td>
+                      <td class="num">${Number(r.qty || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                      <td>${escapeHtml(r.unit)}</td>
+                      <td class="num">${Number(r.total || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    </tr>
+                  `).join("")}
+                  <tr>
+                    <td colspan="4" style="text-align:right;font-weight:700;color:var(--accent);">ESTIMATED TOTAL</td>
+                    <td class="num" style="font-weight:700;color:var(--ok);">${grandTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                  </tr>
+                </tbody>
+              </table>
+            `
+            : `<p style="color:var(--muted);">No BOM / BOQ rows generated yet.</p>`;
+
+          const artifactsHtml = artifacts.length
+            ? `<div class="artifact-list">${artifacts.map((a) => `
+                <a class="artifact-link" href="${escapeHtml(a.download_url)}" target="_blank" download>
+                  <span>⬇ ${escapeHtml(a.filename)}</span>
+                  <span class="artifact-zone">${escapeHtml(a.zone)}</span>
+                </a>
+              `).join("")}</div>`
+            : `<p style="color:var(--muted);">No downloadable deliverables found yet.</p>`;
+
+          reviewModalBody.innerHTML = `
+            <div class="qa-pill ${qa.passed ? "pass" : "fail"}">
+              ${qa.passed ? "✓ QA PASSED" : "✕ QA ALERT"} · ${escapeHtml(qa.code_standard || "NSCP 2015 / ACI 318-19")}
+            </div>
+            <p style="margin-top:0;font-size:12px;color:var(--muted);">${escapeHtml(qa.notes || "")}</p>
+            <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">PNS 49 BOM / BOQ Quantity &amp; Cost Summary</h4>
+            ${bomHtml}
+            <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">Deliverable Downloads (${artifacts.length})</h4>
+            ${artifactsHtml}
+          `;
+        } catch (err) {
+          reviewModalBody.innerHTML = `<p style="color:var(--err);">Failed to load deliverables: ${escapeHtml(err.message || err)}</p>`;
+        }
+      }
+
       // Wire Controls
       btnRun.addEventListener("click", () => triggerPipeline(false));
       btnQaError.addEventListener("click", () => triggerPipeline(true));
+      btnInspect.addEventListener("click", () => openReviewModal());
       btnApprove.addEventListener("click", () => triggerApprove());
+      btnModalApprove.addEventListener("click", async () => {
+        await triggerApprove();
+        closeReviewModal();
+      });
       btnReset.addEventListener("click", () => triggerReset());
       btnSound.addEventListener("click", () => {
         soundEnabled = !soundEnabled;
@@ -1033,6 +1263,11 @@
       modalClose.addEventListener("click", closeModal);
       modalBackdrop.addEventListener("click", (e) => {
         if (e.target === modalBackdrop) closeModal();
+      });
+
+      reviewModalClose.addEventListener("click", closeReviewModal);
+      reviewModal.addEventListener("click", (e) => {
+        if (e.target === reviewModal) closeReviewModal();
       });
 
       document.querySelectorAll(".prop-chip").forEach((chip) => {
@@ -1076,10 +1311,18 @@
         return lx >= box.x && lx <= box.x + box.w && ly >= box.y && ly <= box.y + box.h;
       }
 
+      function getLoungeSpriteHitboxes() {
+        return {
+          manager_sprite: { x: managerPos.x - 12, y: managerPos.y - 22, w: 24, h: 32, label: "Studio Manager (Inspect Package)" },
+          client_reviewer: { x: 384, y: 184, w: 24, h: 32, label: "Client Reviewer (Inspect Package)" }
+        };
+      }
+
       canvas.addEventListener("mousemove", (e) => {
         const { lx, ly, rect } = getLogicalCoords(e);
+        const allBoxes = Object.assign({}, HITBOXES, getLoungeSpriteHitboxes());
         hoverProp = null;
-        for (const [key, box] of Object.entries(HITBOXES)) {
+        for (const [key, box] of Object.entries(allBoxes)) {
           if (hitTest(lx, ly, box)) {
             hoverProp = key;
             break;
@@ -1094,8 +1337,8 @@
           tooltipEl.style.top = Math.max(8, e.clientY - rect.top - 30) + "px";
         } else if (hoverProp) {
           tooltipEl.style.display = "block";
-          tooltipEl.textContent = `Click: ${HITBOXES[hoverProp].label}`;
-          tooltipEl.style.left = Math.min(rect.width - 190, Math.max(8, e.clientX - rect.left + 12)) + "px";
+          tooltipEl.textContent = `Click: ${allBoxes[hoverProp].label}`;
+          tooltipEl.style.left = Math.min(rect.width - 210, Math.max(8, e.clientX - rect.left + 12)) + "px";
           tooltipEl.style.top = Math.max(8, e.clientY - rect.top - 30) + "px";
         } else {
           tooltipEl.style.display = "none";
@@ -1109,7 +1352,10 @@
 
       canvas.addEventListener("click", (e) => {
         const { lx, ly } = getLogicalCoords(e);
-        if (hitTest(lx, ly, HITBOXES.bookshelf)) openPropModal("bookshelf");
+        const loungeSprites = getLoungeSpriteHitboxes();
+        if (hitTest(lx, ly, loungeSprites.manager_sprite) || hitTest(lx, ly, loungeSprites.client_reviewer)) {
+          openReviewModal();
+        } else if (hitTest(lx, ly, HITBOXES.bookshelf)) openPropModal("bookshelf");
         else if (hitTest(lx, ly, HITBOXES.vending)) openPropModal("vending");
         else if (hitTest(lx, ly, HITBOXES.arcade)) openPropModal("arcade");
       });
