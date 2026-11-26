@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bots Room — Design &amp; Build Manager</title>
+  <style>
+    :root {
+      --bg: #0f131a;
+      --panel: #171d28;
+      --panel-alt: #1e2636;
+      --border: #2e3b52;
+      --text: #e6edf7;
+      --muted: #8ea0bc;
+      --accent: #4ecdc4;
+      --accent-2: #ffb703;
+      --ok: #38d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #2b6cb0, #4ecdc4);
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 14px;
+      color: #0b1017;
+      box-shadow: inset 0 0 0 2px rgba(255,255,255,0.2);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      letter-spacing: 0.4px;
+    }
+
+    .brand .subtitle {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .status-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      letter-spacing: 0.5px;
+    }
+
+    .badge.live { color: var(--ok); border-color: rgba(56,211,153,0.45); background: rgba(56,211,153,0.12); }
+    .badge.offline { color: var(--warn); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.12); }
+    .badge.stage-idle { color: var(--muted); }
+    .badge.stage-design { color: #60a5fa; border-color: rgba(96,165,250,0.5); background: rgba(96,165,250,0.12); }
+    .badge.stage-build { color: #c084fc; border-color: rgba(192,132,252,0.5); background: rgba(192,132,252,0.12); }
+    .badge.stage-qa_blocked { color: var(--err); border-color: rgba(248,113,113,0.6); background: rgba(248,113,113,0.15); }
+    .badge.stage-awaiting_approval { color: var(--warn); border-color: rgba(251,191,36,0.6); background: rgba(251,191,36,0.15); }
+    .badge.stage-shipped { color: var(--ok); border-color: rgba(56,211,153,0.6); background: rgba(56,211,153,0.15); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 7px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #283347;
+      border-color: #4b6185;
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    #btn-run {
+      background: #1d4ed8;
+      border-color: #3b82f6;
+      color: #ffffff;
+    }
+    #btn-run:hover:not(:disabled) { background: #2563eb; }
+
+    #btn-qa-error {
+      background: #7f1d1d;
+      border-color: #ef4444;
+      color: #fee2e2;
+    }
+    #btn-qa-error:hover:not(:disabled) { background: #991b1b; }
+
+    #btn-approve {
+      background: #065f46;
+      border-color: #10b981;
+      color: #d1fae5;
+    }
+    #btn-approve:hover:not(:disabled) { background: #047857; }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr);
+      gap: 14px;
+      padding: 14px 18px 20px;
+      max-width: 1520px;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 1080px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .stage-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .canvas-wrapper {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 480 / 330;
+      background: #0b0e14;
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .canvas-wrapper.drag-over {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(78,205,196,0.28);
+    }
+
+    #studio-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+
+    .drop-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.82);
+      border: 2px dashed var(--accent);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--mono);
+      color: var(--accent);
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .canvas-wrapper.drag-over .drop-overlay {
+      display: flex;
+    }
+
+    .canvas-tooltip {
+      position: absolute;
+      display: none;
+      pointer-events: none;
+      z-index: 12;
+      background: rgba(12, 16, 24, 0.94);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 6px 9px;
+      border-radius: 6px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+      max-width: 260px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .studio-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .prop-hints {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .prop-chip {
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .prop-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+    .inspector {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 13px;
+      font-family: var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .agent-grid {
+      display: grid;
+      gap: 8px;
+    }
+
+    .agent-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--muted);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .agent-card.status-working { border-left-color: #60a5fa; }
+    .agent-card.status-done { border-left-color: var(--ok); }
+    .agent-card.status-waiting { border-left-color: var(--warn); }
+    .agent-card.status-alert { border-left-color: var(--err); background: rgba(248,113,113,0.08); }
+
+    .agent-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+
+    .agent-name {
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .agent-pill {
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255,255,255,0.06);
+      color: var(--muted);
+    }
+
+    .agent-card.status-working .agent-pill { color: #93c5fd; background: rgba(96,165,250,0.16); }
+    .agent-card.status-done .agent-pill { color: var(--ok); background: rgba(56,211,153,0.16); }
+    .agent-card.status-waiting .agent-pill { color: var(--warn); background: rgba(251,191,36,0.16); }
+    .agent-card.status-alert .agent-pill { color: var(--err); background: rgba(248,113,113,0.2); }
+
+    .agent-task {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .log-feed {
+      max-height: 185px;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+    }
+
+    .log-entry { line-height: 1.35; word-break: break-word; }
+    .log-entry.level-success { color: var(--ok); }
+    .log-entry.level-warn { color: var(--warn); }
+    .log-entry.level-error { color: var(--err); }
+    .log-entry.level-info { color: #cbd5e1; }
+    .log-ts { color: #64748b; margin-right: 6px; }
+
+    .state-json {
+      margin: 0;
+      max-height: 205px;
+      overflow: auto;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #a5f3fc;
+      line-height: 1.35;
+    }
+
+    /* Modal Drawer */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 14, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-box {
+      width: 100%;
+      max-width: 520px;
+      background: var(--panel);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 16px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+    }
+
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+
+    .modal-head h3 {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 14px;
+      color: var(--accent);
+    }
+
+    .modal-body {
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+
+    .modal-body ul { padding-left: 18px; margin: 8px 0; }
+    .modal-body code {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #0d1118;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #93c5fd;
+    }
+
+    .meter-track {
+      height: 12px;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0 12px;
+    }
+    .meter-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38d399, #4ecdc4);
+      transition: width 0.3s ease;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">BR</div>
+      <div>
+        <h1>Bots Room — Design &amp; Build Manager</h1>
+        <div class="subtitle">Hierarchical Multi-Agent Control Room · NSCP 2015 / ACI 318-19 / BOQ QA</div>
+      </div>
+    </div>
+
+    <div class="status-bar">
+      <span id="ws-status" class="badge offline">OFFLINE SIM</span>
+      <span id="stage-badge" class="badge stage-idle">IDLE</span>
+    </div>
+
+    <div class="controls">
+      <button id="btn-run" type="button">▶ Run Pipeline</button>
+      <button id="btn-qa-error" type="button">⚠ Inject QA Error</button>
+      <button id="btn-approve" type="button" disabled>✓ Approve Deliverable</button>
+      <button id="btn-reset" type="button">↺ Reset</button>
+      <button id="btn-sound" type="button">🔇 Sound: OFF</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="stage-panel">
+      <div id="canvas-wrapper" class="canvas-wrapper">
+        <canvas id="studio-canvas" width="960" height="660"></canvas>
+        <div id="canvas-tooltip" class="canvas-tooltip"></div>
+        <div class="drop-overlay">
+          <strong>DROP FLOOR PLAN FILE (.PDF / .DXF / .PNG)</strong>
+          <span>Uploads to 00_inbox/ and starts automated pipeline</span>
+        </div>
+      </div>
+
+      <div class="studio-footer">
+        <div>
+          <strong>Active Deliverable:</strong>
+          <span id="deliverable-label" style="font-family:var(--mono);color:var(--text);">None</span>
+          &nbsp;|&nbsp;
+          <span>Drop a plan onto the room to upload to <code>00_inbox/</code></span>
+        </div>
+        <div class="prop-hints">
+          <span class="prop-chip" data-modal="bookshelf">📚 Bookshelf (Codes)</span>
+          <span class="prop-chip" data-modal="arcade">🕹 Arcade (Stress Test)</span>
+          <span class="prop-chip" data-modal="vending">🥤 Vending (Quota)</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div class="card">
+        <h2>
+          <span>Agent Hierarchy</span>
+          <span id="project-label" style="color:var(--muted);font-size:11px;">NO PROJECT</span>
+        </h2>
+        <div id="agent-grid" class="agent-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>Live Event Feed</h2>
+        <div id="log-feed" class="log-feed"></div>
+      </div>
+
+      <div class="card">
+        <h2>state.json Bus</h2>
+        <pre id="state-json" class="state-json">{}</pre>
+      </div>
+    </aside>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="modal-title">Inspector</h3>
+        <button id="modal-close" type="button">✕ Close</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const LOGICAL_W = 480;
+      const LOGICAL_H = 330;
+
+      const HITBOXES = {
+        bookshelf: { x: 215, y: 35, w: 65, h: 75, label: "Reference Bookshelf" },
+        conveyor:  { x: 65,  y: 175, w: 185, h: 85, label: "Build & QA Conveyor" },
+        vending:   { x: 335, y: 115, w: 28, h: 52, label: "Quota Vending Machine" },
+        arcade:    { x: 365, y: 130, w: 28, h: 52, label: "Dry-Run Arcade Cabinet" }
+      };
+
+      const MANAGER_TARGETS = {
+        design_studio: { x: 158, y: 114 },
+        build_line:    { x: 162, y: 244 },
+        lounge:        { x: 325, y: 202 }
+      };
+
+      function createDefaultState() {
+        return {
+          project_id: null,
+          stage: "idle",
+          manager_location: "lounge",
+          requires_human_approval: false,
+          active_deliverable: "None",
+          quota: {
+            model: "gemini-2.5-pro",
+            tokens_used: 0,
+            tokens_limit: 250000,
+            requests_used: 0,
+            requests_limit: 500
+          },
+          agents: {
+            plan_scanner: {
+              name: "Plan Scanner",
+              zone: "design_studio",
+              role: "Architectural CAD & Openings Extractor",
+              status: "idle",
+              task: "Standby for floor plans"
+            },
+            structural_designer: {
+              name: "Structural Designer",
+              zone: "design_studio",
+              role: "NSCP 2015 / ACI 318-19 RC Engineer",
+              status: "idle",
+              task: "Standby for grid specifications"
+            },
+            boq_estimator: {
+              name: "BOQ Estimator",
+              zone: "build_line",
+              role: "Quantity Surveyor & Cost Takeoff",
+              status: "idle",
+              task: "Standby for quantity takeoff"
+            },
+            qa_inspector: {
+              name: "QA Inspector",
+              zone: "build_line",
+              role: "Automated BOQ & Deduction Auditor",
+              status: "idle",
+              task: "Standby for BOQ audit"
+            },
+            manager: {
+              name: "Studio Manager",
+              zone: "lounge",
+              role: "Hierarchical Pipeline Supervisor",
+              status: "idle",
+              task: "Ready in lounge for next project"
+            }
+          },
+          logs: [],
+          updated_at: new Date().toISOString()
+        };
+      }
+
+      let appState = createDefaultState();
+      let wsConnected = false;
+      let ws = null;
+      let projectCounter = 1;
+      let soundEnabled = false;
+      let audioCtx = null;
+      let offlineRunning = false;
+
+      // Animation state
+      const managerPos = { x: MANAGER_TARGETS.lounge.x, y: MANAGER_TARGETS.lounge.y };
+      let hoverProp = null;
+
+      // DOM elements
+      const canvas = document.getElementById("studio-canvas");
+      const displayCtx = canvas.getContext("2d");
+      const offscreen = document.createElement("canvas");
+      offscreen.width = LOGICAL_W;
+      offscreen.height = LOGICAL_H;
+      const ctx = offscreen.getContext("2d");
+
+      const wrapperEl = document.getElementById("canvas-wrapper");
+      const tooltipEl = document.getElementById("canvas-tooltip");
+      const wsStatusEl = document.getElementById("ws-status");
+      const stageBadgeEl = document.getElementById("stage-badge");
+      const btnRun = document.getElementById("btn-run");
+      const btnQaError = document.getElementById("btn-qa-error");
+      const btnApprove = document.getElementById("btn-approve");
+      const btnReset = document.getElementById("btn-reset");
+      const btnSound = document.getElementById("btn-sound");
+      const deliverableLabelEl = document.getElementById("deliverable-label");
+      const projectLabelEl = document.getElementById("project-label");
+      const agentGridEl = document.getElementById("agent-grid");
+      const logFeedEl = document.getElementById("log-feed");
+      const stateJsonEl = document.getElementById("state-json");
+
+      const modalBackdrop = document.getElementById("modal-backdrop");
+      const modalTitle = document.getElementById("modal-title");
+      const modalBody = document.getElementById("modal-body");
+      const modalClose = document.getElementById("modal-close");
+
+      // Safe Web Audio chiptune synthesizer
+      function playTone(freq, duration = 0.09, type = "square", gainVal = 0.05) {
+        if (!soundEnabled) return;
+        try {
+          const AudioCtor = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtor) return;
+          if (!audioCtx) audioCtx = new AudioCtor();
+          if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+          gain.gain.setValueAtTime(gainVal, audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start();
+          osc.stop(audioCtx.currentTime + duration);
+        } catch (_err) {
+          // Safely ignore audio restrictions in headless or muted browsers
+        }
+      }
+
+      function playStageChime(stage) {
+        if (!soundEnabled) return;
+        if (stage === "qa_blocked") {
+          playTone(180, 0.16, "sawtooth", 0.06);
+          setTimeout(() => playTone(130, 0.22, "sawtooth", 0.06), 140);
+        } else if (stage === "awaiting_approval") {
+          playTone(523, 0.08, "square");
+          setTimeout(() => playTone(659, 0.08, "square"), 90);
+          setTimeout(() => playTone(784, 0.12, "square"), 180);
+        } else if (stage === "shipped") {
+          playTone(587, 0.08, "triangle");
+          setTimeout(() => playTone(880, 0.14, "triangle"), 100);
+        } else {
+          playTone(440, 0.06, "square", 0.035);
+        }
+      }
+
+      function nextProjectId() {
+        const id = `PRJ-${String(projectCounter).padStart(3, "0")}`;
+        projectCounter += 1;
+        return id;
+      }
+
+      function setWsBadge(connected) {
+        wsConnected = connected;
+        wsStatusEl.textContent = connected ? "LIVE WS" : "OFFLINE SIM";
+        wsStatusEl.className = "badge " + (connected ? "live" : "offline");
+      }
+
+      function applyState(newState) {
+        const prevStage = appState.stage;
+        appState = newState;
+
+        const stage = (appState.stage || "idle").toLowerCase();
+        stageBadgeEl.textContent = stage.toUpperCase();
+        stageBadgeEl.className = `badge stage-${stage}`;
+
+        btnApprove.disabled = appState.requires_human_approval !== true;
+
+        deliverableLabelEl.textContent = appState.active_deliverable || "None";
+        projectLabelEl.textContent = appState.project_id ? appState.project_id : "NO PROJECT";
+
+        // Render Agent Cards
+        const order = ["plan_scanner", "structural_designer", "boq_estimator", "qa_inspector", "manager"];
+        agentGridEl.innerHTML = "";
+        for (const key of order) {
+          const ag = appState.agents && appState.agents[key];
+          if (!ag) continue;
+          const card = document.createElement("div");
+          card.className = `agent-card status-${ag.status || "idle"}`;
+          card.innerHTML = `
+            <div class="agent-top">
+              <span class="agent-name">${escapeHtml(ag.name)}</span>
+              <span class="agent-pill">${escapeHtml(ag.status || "idle")}</span>
+            </div>
+            <div class="agent-task">${escapeHtml(ag.task || "")}</div>
+          `;
+          agentGridEl.appendChild(card);
+        }
+
+        // Render Logs
+        const logs = Array.isArray(appState.logs) ? appState.logs.slice(-20).reverse() : [];
+        logFeedEl.innerHTML = logs.length
+          ? logs.map((entry) => {
+              const ts = (entry.timestamp || "").slice(11, 19);
+              const lvl = entry.level || "info";
+              return `<div class="log-entry level-${escapeHtml(lvl)}"><span class="log-ts">[${escapeHtml(ts)}]</span><strong>${escapeHtml(entry.agent || "sys")}:</strong> ${escapeHtml(entry.message || "")}</div>`;
+            }).join("")
+          : `<div class="log-entry level-info">Waiting for pipeline activity...</div>`;
+
+        // Render formatted state.json
+        stateJsonEl.textContent = JSON.stringify(appState, null, 2);
+
+        if (prevStage !== stage) {
+          playStageChime(stage);
+        }
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      // WebSocket Connection + Initial Sync
+      function connectWebSocket() {
+        if (window.location.protocol === "file:") {
+          setWsBadge(false);
+          return;
+        }
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const url = `${proto}//${window.location.host}/ws`;
+        try {
+          ws = new WebSocket(url);
+          ws.onopen = () => {
+            setWsBadge(true);
+          };
+          ws.onmessage = (event) => {
+            try {
+              const msg = JSON.parse(event.data);
+              if (msg && msg.type === "state_update" && msg.state) {
+                applyState(msg.state);
+              }
+            } catch (_e) {}
+          };
+          ws.onclose = () => {
+            setWsBadge(false);
+            setTimeout(connectWebSocket, 2500);
+          };
+          ws.onerror = () => {
+            setWsBadge(false);
+          };
+        } catch (_e) {
+          setWsBadge(false);
+        }
+      }
+
+      async function fetchInitialState() {
+        if (window.location.protocol === "file:") return;
+        try {
+          const res = await fetch("/api/state");
+          if (res.ok) {
+            const data = await res.json();
+            applyState(data);
+          }
+        } catch (_e) {
+          setWsBadge(false);
+        }
+      }
+
+      // Offline simulation fallback
+      function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+      }
+
+      function pushLocalLog(state, agent, message, level = "info") {
+        state.logs.push({
+          timestamp: new Date().toISOString(),
+          agent,
+          level,
+          message
+        });
+        state.updated_at = new Date().toISOString();
+      }
+
+      async function runOfflineSimulation(projectId, simulateQaError) {
+        if (offlineRunning) return;
+        offlineRunning = true;
+        const s = JSON.parse(JSON.stringify(appState));
+        s.project_id = projectId;
+        s.stage = "design";
+        s.manager_location = "design_studio";
+        s.requires_human_approval = false;
+        s.active_deliverable = `${projectId} — Offline Plan Scan`;
+        Object.keys(s.agents).forEach((k) => {
+          s.agents[k].status = k === "manager" ? "working" : "idle";
+        });
+        s.agents.manager.task = `Directing ${projectId} (Offline Sim)`;
+        pushLocalLog(s, "manager", `Started offline sim for ${projectId}`, "info");
+        applyState(s);
+        await sleep(500);
+
+        s.agents.plan_scanner.status = "working";
+        s.agents.plan_scanner.task = "Extracting grids & openings";
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(550);
+
+        s.agents.plan_scanner.status = "done";
+        s.agents.plan_scanner.task = `Generated ${projectId}_grids_and_openings.json`;
+        s.quota.tokens_used += 1850;
+        s.quota.requests_used += 1;
+        s.active_deliverable = `${projectId}_grids_and_openings.json`;
+        pushLocalLog(s, "plan_scanner", "Generated grids & openings JSON", "success");
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(450);
+
+        s.agents.structural_designer.status = "working";
+        s.agents.structural_designer.task = "Sizing RC members (NSCP 2015)";
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(550);
+
+        s.agents.structural_designer.status = "done";
+        s.agents.structural_designer.task = `Issued ${projectId}_structural_schedule.json`;
+        s.quota.tokens_used += 2420;
+        s.quota.requests_used += 1;
+        s.active_deliverable = `${projectId}_structural_schedule.json`;
+        pushLocalLog(s, "structural_designer", "Issued NSCP 2015 structural schedule", "success");
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(450);
+
+        s.stage = "build";
+        s.manager_location = "build_line";
+        s.agents.boq_estimator.status = "working";
+        s.agents.boq_estimator.task = "Computing BOQ takeoff";
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(550);
+
+        s.agents.boq_estimator.status = "done";
+        s.agents.boq_estimator.task = `Generated ${projectId}_BOQ_Audit.csv`;
+        s.quota.tokens_used += 1960;
+        s.quota.requests_used += 1;
+        s.active_deliverable = `${projectId}_BOQ_Audit.csv`;
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(450);
+
+        s.agents.qa_inspector.status = "working";
+        s.agents.qa_inspector.task = "Auditing BOQ deductions";
+        applyState(JSON.parse(JSON.stringify(s)));
+        await sleep(550);
+
+        s.quota.tokens_used += 1120;
+        s.quota.requests_used += 1;
+
+        if (simulateQaError) {
+          s.stage = "qa_blocked";
+          s.requires_human_approval = false;
+          s.agents.qa_inspector.status = "alert";
+          s.agents.qa_inspector.task = "QA FAIL: Opening deductions omitted";
+          s.agents.manager.status = "alert";
+          s.agents.manager.task = "Halted by QA gate";
+          s.active_deliverable = `${projectId}_BOQ_Audit.csv (QA BLOCKED)`;
+          pushLocalLog(s, "qa_inspector", "QA REJECTED: Deductions <= 0", "error");
+          applyState(JSON.parse(JSON.stringify(s)));
+          offlineRunning = false;
+          return;
+        }
+
+        s.agents.qa_inspector.status = "done";
+        s.agents.qa_inspector.task = "QA PASS: Deductions verified";
+        s.stage = "awaiting_approval";
+        s.manager_location = "lounge";
+        s.requires_human_approval = true;
+        s.agents.manager.status = "waiting";
+        s.agents.manager.task = "Awaiting human approval in Lounge";
+        s.active_deliverable = `${projectId} Deliverable Package (3 files ready)`;
+        pushLocalLog(s, "manager", "Awaiting human approval in Lounge", "warn");
+        applyState(JSON.parse(JSON.stringify(s)));
+        offlineRunning = false;
+      }
+
+      // API Trigger Helpers
+      async function triggerPipeline(simulateQaError) {
+        const projectId = nextProjectId();
+        playTone(520, 0.06, "square");
+        if (!wsConnected) {
+          runOfflineSimulation(projectId, simulateQaError);
+          return;
+        }
+        try {
+          const res = await fetch("/api/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              project_id: projectId,
+              simulate_qa_error: simulateQaError
+            })
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            console.warn("Run request returned", res.status, err);
+          }
+        } catch (_e) {
+          runOfflineSimulation(projectId, simulateQaError);
+        }
+      }
+
+      async function triggerApprove() {
+        playTone(660, 0.08, "triangle");
+        if (!wsConnected) {
+          if (!appState.requires_human_approval) return;
+          const s = JSON.parse(JSON.stringify(appState));
+          s.stage = "shipped";
+          s.requires_human_approval = false;
+          s.agents.manager.status = "done";
+          s.agents.manager.task = `Shipped ${s.project_id}`;
+          s.active_deliverable = `${s.project_id} Shipped (3 files)`;
+          pushLocalLog(s, "manager", "Deliverable approved & shipped (Offline Sim)", "success");
+          applyState(s);
+          return;
+        }
+        await fetch("/api/approve", { method: "POST" }).catch(() => {});
+      }
+
+      async function triggerReset() {
+        playTone(300, 0.07, "square");
+        if (!wsConnected) {
+          offlineRunning = false;
+          applyState(createDefaultState());
+          return;
+        }
+        await fetch("/api/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_files: false })
+        }).catch(() => {});
+      }
+
+      // Modals for Clickable Room Props
+      function openPropModal(propKey) {
+        playTone(720, 0.05, "triangle");
+        if (propKey === "bookshelf") {
+          modalTitle.textContent = "📚 Design Studio Bookshelf — Codes & Rates";
+          modalBody.innerHTML = `
+            <p>Active engineering standards &amp; prompt references used by Zone 1 and Zone 2 agents:</p>
+            <ul>
+              <li><strong>NSCP 2015</strong> — National Structural Code of the Philippines (Seismic Zone 4, SMRF detailing).</li>
+              <li><strong>ACI 318-19</strong> — Building Code Requirements for Structural Concrete (<code>f'c = 28 MPa</code>, <code>fy = 415 MPa</code>).</li>
+              <li><strong>DPWH Standard Unit Rates</strong> — Exterior Paint Finish: <code>PHP 425.00/sqm</code>; Interior Partition Paint: <code>PHP 360.00/sqm</code>.</li>
+              <li><strong>QA Audit Rule</strong> — Every wall paint line item must satisfy <code>Deductions_sqm &gt; 0</code> and <code>Gross - Deductions == Net</code>.</li>
+            </ul>
+          `;
+        } else if (propKey === "arcade") {
+          modalTitle.textContent = "🕹 Retro Arcade — Dry-Run Stress Test Simulator";
+          modalBody.innerHTML = `
+            <p>Launch deterministic dry-run scenarios to verify the multi-agent pipeline and QA gate:</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+              <button id="arcade-pass" type="button" style="background:#1d4ed8;border-color:#3b82f6;">▶ Launch Clean Pass Run</button>
+              <button id="arcade-fail" type="button" style="background:#7f1d1d;border-color:#ef4444;">⚠ Launch QA Fault Injection</button>
+            </div>
+          `;
+          setTimeout(() => {
+            const pBtn = document.getElementById("arcade-pass");
+            const fBtn = document.getElementById("arcade-fail");
+            if (pBtn) pBtn.onclick = () => { closeModal(); triggerPipeline(false); };
+            if (fBtn) fBtn.onclick = () => { closeModal(); triggerPipeline(true); };
+          }, 0);
+        } else if (propKey === "vending") {
+          const q = appState.quota || { model: "gemini-2.5-pro", tokens_used: 0, tokens_limit: 250000, requests_used: 0, requests_limit: 500 };
+          const tokPct = Math.min(100, Math.round((q.tokens_used / Math.max(1, q.tokens_limit)) * 100));
+          const reqPct = Math.min(100, Math.round((q.requests_used / Math.max(1, q.requests_limit)) * 100));
+          modalTitle.textContent = "🥤 Lounge Vending Machine — Live Model Quota";
+          modalBody.innerHTML = `
+            <p><strong>Active Model:</strong> <code>${escapeHtml(q.model)}</code></p>
+            <div>Daily Token Usage: <strong>${q.tokens_used.toLocaleString()}</strong> / ${q.tokens_limit.toLocaleString()} (${tokPct}%)</div>
+            <div class="meter-track"><div class="meter-fill" style="width:${tokPct}%"></div></div>
+            <div>Daily Requests: <strong>${q.requests_used}</strong> / ${q.requests_limit} (${reqPct}%)</div>
+            <div class="meter-track"><div class="meter-fill" style="width:${reqPct}%"></div></div>
+          `;
+        }
+        modalBackdrop.classList.add("open");
+      }
+
+      function closeModal() {
+        modalBackdrop.classList.remove("open");
+      }
+
+      // Wire Controls
+      btnRun.addEventListener("click", () => triggerPipeline(false));
+      btnQaError.addEventListener("click", () => triggerPipeline(true));
+      btnApprove.addEventListener("click", () => triggerApprove());
+      btnReset.addEventListener("click", () => triggerReset());
+      btnSound.addEventListener("click", () => {
+        soundEnabled = !soundEnabled;
+        btnSound.textContent = soundEnabled ? "🔊 Sound: ON" : "🔇 Sound: OFF";
+        if (soundEnabled) playTone(600, 0.08, "square");
+      });
+
+      modalClose.addEventListener("click", closeModal);
+      modalBackdrop.addEventListener("click", (e) => {
+        if (e.target === modalBackdrop) closeModal();
+      });
+
+      document.querySelectorAll(".prop-chip").forEach((chip) => {
+        chip.addEventListener("click", () => openPropModal(chip.dataset.modal));
+      });
+
+      // Drag and Drop Upload
+      wrapperEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        wrapperEl.classList.add("drag-over");
+      });
+      wrapperEl.addEventListener("dragleave", () => {
+        wrapperEl.classList.remove("drag-over");
+      });
+      wrapperEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        wrapperEl.classList.remove("drag-over");
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!file) return;
+        playTone(540, 0.08, "triangle");
+        if (!wsConnected) {
+          runOfflineSimulation(file.name.replace(/\.[^.]+$/, "").toUpperCase() || "UPLOAD-01", false);
+          return;
+        }
+        const fd = new FormData();
+        fd.append("file", file);
+        try {
+          await fetch("/api/upload", { method: "POST", body: fd });
+        } catch (_err) {}
+      });
+
+      // Logical 480x330 Pointer Conversion & Hitboxes
+      function getLogicalCoords(e) {
+        const rect = canvas.getBoundingClientRect();
+        const lx = (e.clientX - rect.left) * (LOGICAL_W / rect.width);
+        const ly = (e.clientY - rect.top) * (LOGICAL_H / rect.height);
+        return { lx, ly, rect };
+      }
+
+      function hitTest(lx, ly, box) {
+        return lx >= box.x && lx <= box.x + box.w && ly >= box.y && ly <= box.y + box.h;
+      }
+
+      canvas.addEventListener("mousemove", (e) => {
+        const { lx, ly, rect } = getLogicalCoords(e);
+        hoverProp = null;
+        for (const [key, box] of Object.entries(HITBOXES)) {
+          if (hitTest(lx, ly, box)) {
+            hoverProp = key;
+            break;
+          }
+        }
+        canvas.style.cursor = hoverProp && hoverProp !== "conveyor" ? "pointer" : "default";
+
+        if (hoverProp === "conveyor") {
+          tooltipEl.style.display = "block";
+          tooltipEl.textContent = `Deliverable: ${appState.active_deliverable || "None"}`;
+          tooltipEl.style.left = Math.min(rect.width - 210, Math.max(8, e.clientX - rect.left + 12)) + "px";
+          tooltipEl.style.top = Math.max(8, e.clientY - rect.top - 30) + "px";
+        } else if (hoverProp) {
+          tooltipEl.style.display = "block";
+          tooltipEl.textContent = `Click: ${HITBOXES[hoverProp].label}`;
+          tooltipEl.style.left = Math.min(rect.width - 190, Math.max(8, e.clientX - rect.left + 12)) + "px";
+          tooltipEl.style.top = Math.max(8, e.clientY - rect.top - 30) + "px";
+        } else {
+          tooltipEl.style.display = "none";
+        }
+      });
+
+      canvas.addEventListener("mouseleave", () => {
+        hoverProp = null;
+        tooltipEl.style.display = "none";
+      });
+
+      canvas.addEventListener("click", (e) => {
+        const { lx, ly } = getLogicalCoords(e);
+        if (hitTest(lx, ly, HITBOXES.bookshelf)) openPropModal("bookshelf");
+        else if (hitTest(lx, ly, HITBOXES.vending)) openPropModal("vending");
+        else if (hitTest(lx, ly, HITBOXES.arcade)) openPropModal("arcade");
+      });
+
+      // ================================================================
+      // Pixel-Art Isometric Studio Renderer (480x330 logical offscreen)
+      // ================================================================
+      function px(x, y, w, h, color) {
+        ctx.fillStyle = color;
+        ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+      }
+
+      function poly(pts, fill, stroke = null) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+        if (stroke) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+
+      function drawAgentSprite(x, y, shirtColor, hatColor, status, tick) {
+        const bob = status === "working" ? Math.round(Math.sin(tick * 0.25)) : 0;
+        // Shadow
+        px(x - 6, y + 7, 12, 3, "rgba(0,0,0,0.35)");
+        // Legs
+        px(x - 4, y + 2, 3, 6, "#1f2937");
+        px(x + 1, y + 2, 3, 6, "#1f2937");
+        // Torso
+        px(x - 5, y - 6 + bob, 10, 9, shirtColor);
+        // Head
+        px(x - 4, y - 13 + bob, 8, 7, "#f6c9a0");
+        // Eyes
+        px(x - 2, y - 10 + bob, 1, 2, "#111827");
+        px(x + 1, y - 10 + bob, 1, 2, "#111827");
+        // Hard hat or hair
+        if (hatColor) {
+          px(x - 5, y - 16 + bob, 10, 4, hatColor);
+          px(x - 6, y - 13 + bob, 12, 1, hatColor);
+        } else {
+          px(x - 4, y - 15 + bob, 8, 3, "#3b2f2f");
+        }
+        // Status indicator pip above head
+        if (status === "working") {
+          const pulse = Math.floor(tick / 8) % 2 === 0 ? "#60a5fa" : "#93c5fd";
+          px(x - 2, y - 21 + bob, 4, 4, pulse);
+        } else if (status === "done") {
+          px(x - 2, y - 21, 4, 4, "#38d399");
+        } else if (status === "alert") {
+          const blink = Math.floor(tick / 6) % 2 === 0 ? "#ef4444" : "#fef08a";
+          px(x - 3, y - 22, 6, 5, blink);
+        } else if (status === "waiting") {
+          px(x - 2, y - 21, 4, 4, "#fbbf24");
+        }
+      }
+
+      function drawStudio(tick) {
+        // Backdrop
+        px(0, 0, LOGICAL_W, LOGICAL_H, "#121722");
+
+        // --- ROOM CUTAWAY SHELL ---
+        // Left Back Wall (Brick - Zone 1 Design Studio)
+        poly([[18, 125], [278, 22], [278, 120], [18, 212]], "#5c3329", "#3c1f18");
+        // Brick mortar lines
+        ctx.fillStyle = "rgba(35,16,12,0.38)";
+        for (let r = 0; r < 8; r++) {
+          const yOff = r * 11;
+          for (let c = 0; c < 10; c++) {
+            const bx = 28 + c * 24 + (r % 2) * 10;
+            const by = 130 + yOff - c * 9;
+            if (bx < 268 && by > 28 && by < 195) {
+              ctx.fillRect(bx, by, 12, 2);
+            }
+          }
+        }
+
+        // Right Back Wall (Warm Lounge Plaster)
+        poly([[278, 22], [462, 108], [462, 206], [278, 120]], "#374151", "#1f2937");
+
+        // Floor Zone 1 (Design Studio warm hardwood)
+        poly([[18, 212], [278, 120], [312, 136], [108, 210]], "#785134", "#4d321f");
+        // Floor Zone 2 (Build & QA concrete)
+        poly([[18, 212], [248, 148], [322, 184], [126, 304]], "#475569", "#334155");
+        // Floor Zone 3 (Lounge slate + rug)
+        poly([[278, 120], [462, 206], [336, 304], [218, 248]], "#2d3748", "#1e293b");
+
+        // Zone Labels
+        ctx.font = "bold 7px monospace";
+        ctx.fillStyle = "rgba(255,255,255,0.65)";
+        ctx.fillText("Z1: DESIGN STUDIO", 30, 32);
+        ctx.fillText("Z2: BUILD & QA LINE", 24, 318);
+        ctx.fillText("Z3: MANAGER LOUNGE", 358, 318);
+
+        // --- ZONE 1: DESIGN STUDIO ---
+        // Industrial Windows + Potted Plants
+        for (let w = 0; w < 2; w++) {
+          const wx = 44 + w * 74;
+          const wy = 92 - w * 28;
+          poly([[wx, wy], [wx + 46, wy - 18], [wx + 46, wy + 22], [wx, wy + 40]], "#93c5fd", "#1e293b");
+          // Window mullions
+          px(wx + 22, wy - 8, 2, 38, "#334155");
+          // Potted plant on sill
+          px(wx + 8, wy + 28, 8, 6, "#b45309");
+          px(wx + 9, wy + 22, 6, 6, "#22c55e");
+          px(wx + 11, wy + 19, 3, 4, "#4ade80");
+        }
+
+        // Bookshelf (Hitbox: x:215, y:35, w:65, h:75)
+        const bs = HITBOXES.bookshelf;
+        px(bs.x + 4, bs.y + 4, bs.w - 8, bs.h - 6, "#5a3921");
+        px(bs.x + 7, bs.y + 7, bs.w - 14, bs.h - 12, "#3b2414");
+        // Shelves with colorful books & rolled blueprints
+        const bookColors = ["#ef4444", "#3b82f6", "#f59e0b", "#10b981", "#a855f7", "#38bdf8"];
+        for (let s = 0; s < 3; s++) {
+          const sy = bs.y + 22 + s * 18;
+          px(bs.x + 7, sy, bs.w - 14, 3, "#6b4423");
+          for (let b = 0; b < 7; b++) {
+            px(bs.x + 10 + b * 6, sy - 11, 4, 11, bookColors[(b + s * 2) % bookColors.length]);
+          }
+        }
+        // Rolled blueprint tubes on top of bookshelf
+        px(bs.x + 12, bs.y + 1, 20, 4, "#e0f2fe");
+        px(bs.x + 36, bs.y + 2, 16, 3, "#bae6fd");
+        if (hoverProp === "bookshelf") {
+          ctx.strokeStyle = "#4ecdc4";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(bs.x, bs.y, bs.w, bs.h);
+        }
+
+        // Design Desks, CAD Blueprints & Flickering Monitors
+        const scannerWorking = appState.agents.plan_scanner.status === "working";
+        const structWorking = appState.agents.structural_designer.status === "working";
+
+        // Desk 1 (Plan Scanner)
+        poly([[74, 148], [134, 126], [156, 136], [96, 158]], "#9a6b42", "#4a301a");
+        px(80, 154, 4, 14, "#4a301a");
+        px(146, 136, 4, 14, "#4a301a");
+        // Blueprint sheet on desk 1
+        poly([[102, 142], [126, 133], [136, 138], [112, 147]], "#1d4ed8", "#93c5fd");
+        // Monitor 1
+        px(88, 127, 16, 12, "#1e293b");
+        const mon1Col = scannerWorking
+          ? (Math.floor(tick / 4) % 2 === 0 ? "#38bdf8" : "#7dd3fc")
+          : "#0f766e";
+        px(90, 129, 12, 8, mon1Col);
+
+        // Desk 2 (Structural Designer)
+        poly([[154, 120], [214, 98], [236, 108], [176, 130]], "#9a6b42", "#4a301a");
+        px(160, 126, 4, 14, "#4a301a");
+        px(226, 108, 4, 14, "#4a301a");
+        // Blueprint sheet on desk 2
+        poly([[184, 114], [208, 105], [218, 110], [194, 119]], "#1e40af", "#bae6fd");
+        // Monitor 2
+        px(168, 99, 16, 12, "#1e293b");
+        const mon2Col = structWorking
+          ? (Math.floor(tick / 5) % 2 === 0 ? "#a78bfa" : "#c4b5fd")
+          : "#1e3a8a";
+        px(170, 101, 12, 8, mon2Col);
+
+        // Sleeping Studio Dog near Design Studio
+        const breathe = Math.floor(tick / 20) % 2;
+        px(48, 174, 16, 8, "#d97706");
+        px(44, 173 + breathe, 6, 6, "#b45309");
+        px(63, 177, 4, 2, "#92400e");
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "6px monospace";
+        ctx.fillText(breathe ? "z" : "Z", 42, 168 - breathe);
+
+        // Zone 1 Agents
+        drawAgentSprite(118, 152, "#3b82f6", null, appState.agents.plan_scanner.status, tick);
+        drawAgentSprite(198, 124, "#8b5cf6", null, appState.agents.structural_designer.status, tick);
+
+        // --- ZONE 2: BUILD & QA ASSEMBLY LINE ---
+        // Conveyor Belt (Hitbox: x:65, y:175, w:185, h:85)
+        const cv = HITBOXES.conveyor;
+        poly([[72, 232], [228, 178], [248, 190], [92, 246]], "#1e293b", "#0f172a");
+        // Belt legs
+        px(88, 244, 5, 16, "#334155");
+        px(164, 218, 5, 16, "#334155");
+        px(236, 192, 5, 16, "#334155");
+
+        // Animated belt rollers & moving data/material cubes
+        const beltSpeed = (appState.stage === "build" || appState.stage === "design") ? 0.55 : 0.12;
+        const cubeColors = ["#38bdf8", "#f59e0b", "#34d399", "#f472b6"];
+        for (let i = 0; i < 4; i++) {
+          const t = ((tick * beltSpeed * 0.012) + i * 0.25) % 1;
+          const cx = 86 + t * 144;
+          const cy = 232 - t * 50;
+          px(cx, cy - 8, 10, 9, cubeColors[i % cubeColors.length]);
+          px(cx + 2, cy - 10, 6, 3, "rgba(255,255,255,0.45)");
+        }
+
+        // Articulated Robotic Arm
+        const armActive = appState.agents.boq_estimator.status === "working";
+        const armAngle = armActive ? Math.sin(tick * 0.18) * 6 : 0;
+        px(114, 186, 12, 10, "#f59e0b");
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(120, 188);
+        ctx.lineTo(132 + armAngle, 170);
+        ctx.lineTo(148 + armAngle, 182 - armAngle * 0.4);
+        ctx.stroke();
+
+        // Inspection Scanner Booth + Live Status Beacon
+        px(184, 164, 34, 34, "#334155");
+        px(189, 172, 24, 24, "#0f172a");
+        const qaStatus = appState.agents.qa_inspector.status;
+        let beaconColor = "#64748b";
+        if (qaStatus === "done" || appState.stage === "shipped" || appState.stage === "awaiting_approval") {
+          beaconColor = "#22c55e";
+        } else if (qaStatus === "working") {
+          beaconColor = Math.floor(tick / 6) % 2 === 0 ? "#fbbf24" : "#f59e0b";
+        } else if (qaStatus === "alert" || appState.stage === "qa_blocked") {
+          beaconColor = Math.floor(tick / 5) % 2 === 0 ? "#ef4444" : "#fca5a5";
+        }
+        px(197, 157, 8, 7, beaconColor);
+        // Scanner laser beam when working
+        if (qaStatus === "working") {
+          px(191, 176 + (tick % 16), 20, 2, "rgba(251,191,36,0.75)");
+        }
+
+        if (hoverProp === "conveyor") {
+          ctx.strokeStyle = "#4ecdc4";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(cv.x, cv.y, cv.w, cv.h);
+        }
+
+        // Shipping Crates
+        const crateCount = appState.stage === "shipped" ? 3 : 1;
+        for (let k = 0; k < crateCount; k++) {
+          const sx = 54 + k * 18;
+          const sy = 258 + (k % 2) * 8;
+          px(sx, sy, 15, 14, "#b45309");
+          px(sx + 2, sy + 2, 11, 10, "#d97706");
+          px(sx + 2, sy + 6, 11, 2, "#92400e");
+        }
+
+        // Zone 2 Hard-Hat Operators
+        drawAgentSprite(124, 256, "#f97316", "#facc15", appState.agents.boq_estimator.status, tick);
+        drawAgentSprite(226, 224, "#06b6d4", "#facc15", appState.agents.qa_inspector.status, tick);
+
+        // --- ZONE 3: MANAGER & CLIENT LOUNGE ---
+        // Warm String Lights along Right Wall
+        ctx.strokeStyle = "#64748b";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(284, 40);
+        ctx.quadraticCurveTo(370, 96, 456, 120);
+        ctx.stroke();
+        const lightColors = ["#fde047", "#fdba74", "#fef08a", "#fb923c"];
+        for (let l = 0; l < 7; l++) {
+          const lx = 296 + l * 24;
+          const ly = 54 + l * 10 + Math.sin(l) * 3;
+          px(lx, ly, 3, 3, lightColors[(l + Math.floor(tick / 15)) % lightColors.length]);
+        }
+
+        // Patterned Rug
+        poly([[282, 222], [358, 186], [420, 218], [344, 254]], "#7c2d12", "#c2410c");
+        poly([[302, 222], [358, 196], [400, 218], [344, 244]], "#9a3412", "#fb923c");
+
+        // Vending Machine (Hitbox: x:335, y:115, w:28, h:52)
+        const vm = HITBOXES.vending;
+        px(vm.x + 2, vm.y + 2, vm.w - 4, vm.h - 4, "#dc2626");
+        px(vm.x + 5, vm.y + 6, vm.w - 10, 22, "#e0f2fe");
+        px(vm.x + 7, vm.y + 10, 4, 4, "#38bdf8");
+        px(vm.x + 13, vm.y + 10, 4, 4, "#4ade80");
+        px(vm.x + 7, vm.y + 18, 4, 4, "#fbbf24");
+        px(vm.x + 13, vm.y + 18, 4, 4, "#f87171");
+        px(vm.x + 6, vm.y + 34, vm.w - 12, 8, "#1e293b");
+        if (hoverProp === "vending") {
+          ctx.strokeStyle = "#4ecdc4";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(vm.x, vm.y, vm.w, vm.h);
+        }
+
+        // Retro Arcade Cabinet (Hitbox: x:365, y:130, w:28, h:52)
+        const ac = HITBOXES.arcade;
+        px(ac.x + 2, ac.y + 2, ac.w - 4, ac.h - 4, "#4338ca");
+        px(ac.x + 5, ac.y + 8, ac.w - 10, 14, Math.floor(tick / 10) % 2 === 0 ? "#22d3ee" : "#a855f7");
+        px(ac.x + 5, ac.y + 25, ac.w - 10, 5, "#1e1b4b");
+        px(ac.x + 8, ac.y + 24, 2, 3, "#f43f5e");
+        px(ac.x + 15, ac.y + 26, 3, 2, "#facc15");
+        if (hoverProp === "arcade") {
+          ctx.strokeStyle = "#4ecdc4";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(ac.x, ac.y, ac.w, ac.h);
+        }
+
+        // Sofa + Client Reviewer
+        poly([[364, 212], [412, 188], [430, 198], [382, 222]], "#0f766e", "#115e59");
+        px(382, 220, 44, 12, "#14b8a6");
+        // Client Reviewer seated on sofa
+        drawAgentSprite(396, 206, "#ec4899", null, appState.requires_human_approval ? "waiting" : "idle", tick);
+
+        // Coffee Table
+        poly([[326, 226], [356, 212], [374, 222], [344, 236]], "#78350f", "#451a03");
+        px(346, 220, 5, 4, "#f8fafc"); // coffee mug
+
+        // --- MANAGER SPRITE (Smooth Interpolation) ---
+        const loc = appState.manager_location || "lounge";
+        const target = MANAGER_TARGETS[loc] || MANAGER_TARGETS.lounge;
+        managerPos.x += (target.x - managerPos.x) * 0.08;
+        managerPos.y += (target.y - managerPos.y) * 0.08;
+        drawAgentSprite(
+          Math.round(managerPos.x),
+          Math.round(managerPos.y),
+          "#10b981",
+          "#f8fafc",
+          appState.agents.manager.status,
+          tick
+        );
+
+        // Blit crisp pixel buffer to display canvas
+        displayCtx.imageSmoothingEnabled = false;
+        displayCtx.clearRect(0, 0, canvas.width, canvas.height);
+        displayCtx.drawImage(offscreen, 0, 0, canvas.width, canvas.height);
+      }
+
+      let frameTick = 0;
+      function loop() {
+        frameTick += 1;
+        drawStudio(frameTick);
+        requestAnimationFrame(loop);
+      }
+
+      // Initialize
+      applyState(appState);
+      fetchInitialState();
+      connectWebSocket();
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>

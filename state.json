@@ -1,0 +1,53 @@
+{
+  "project_id": null,
+  "stage": "idle",
+  "manager_location": "lounge",
+  "requires_human_approval": false,
+  "active_deliverable": "None",
+  "quota": {
+    "model": "gemini-2.5-pro",
+    "tokens_used": 0,
+    "tokens_limit": 250000,
+    "requests_used": 0,
+    "requests_limit": 500
+  },
+  "agents": {
+    "plan_scanner": {
+      "name": "Plan Scanner",
+      "zone": "design_studio",
+      "role": "Architectural CAD & Openings Extractor",
+      "status": "idle",
+      "task": "Standby for floor plans"
+    },
+    "structural_designer": {
+      "name": "Structural Designer",
+      "zone": "design_studio",
+      "role": "NSCP 2015 / ACI 318-19 RC Engineer",
+      "status": "idle",
+      "task": "Standby for grid specifications"
+    },
+    "boq_estimator": {
+      "name": "BOQ Estimator",
+      "zone": "build_line",
+      "role": "Quantity Surveyor & Cost Takeoff",
+      "status": "idle",
+      "task": "Standby for quantity takeoff"
+    },
+    "qa_inspector": {
+      "name": "QA Inspector",
+      "zone": "build_line",
+      "role": "Automated BOQ & Deduction Auditor",
+      "status": "idle",
+      "task": "Standby for BOQ audit"
+    },
+    "manager": {
+      "name": "Studio Manager",
+      "zone": "lounge",
+      "role": "Hierarchical Pipeline Supervisor",
+      "status": "idle",
+      "task": "Ready in lounge for next project"
+    }
+  },
+  "logs": [],
+  "updated_at": "2026-01-01T00:00:00Z"
+}

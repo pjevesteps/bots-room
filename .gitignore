@@ -1,0 +1,19 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+.env
+
+# Generated workspace artifacts (keep folder structure via .gitkeep)
+00_inbox/*
+!00_inbox/.gitkeep
+01_design_studio/*
+!01_design_studio/.gitkeep
+02_build_line/*
+!02_build_line/.gitkeep
+03_ready_to_ship/*
+!03_ready_to_ship/.gitkeep
