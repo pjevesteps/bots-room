@@ -50,6 +50,7 @@ def _start_bots_room_server(
     env["BOTS_ROOM_DATA_DIR"] = str(data_dir)
     env["PIPELINE_STEP_DELAY"] = "0.05"
     env["STRUCTURAL_BACKEND_URL"] = structural_backend_url
+    env["STRUCT_AI_DISABLE_GENAI"] = "1"
 
     proc = subprocess.Popen(
         [
@@ -450,3 +451,49 @@ def test_lounge_review_modal_in_playwright(server_data_dir: Path) -> None:
             expect(page.locator("#stage-badge")).to_have_text("SHIPPED", timeout=5000)
         finally:
             browser.close()
+
+
+def test_struct_ai_beam_workflow(server_data_dir: Path) -> None:
+    resp = httpx.post(
+        f"{BASE_URL}/api/run",
+        json={
+            "project_id": "BEAM-AI-01",
+            "simulate_qa_error": False,
+            "mode": "struct_ai_beam",
+            "prompt": (
+                "Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, "
+                "f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015."
+            ),
+        },
+        timeout=5.0,
+    )
+    assert resp.status_code == 200
+
+    state = poll_until_stage("awaiting_approval", timeout=25.0)
+    assert state["project_id"] == "BEAM-AI-01"
+    assert state["requires_human_approval"] is True
+    assert state["manager_location"] == "lounge"
+
+    design_dir = server_data_dir / "01_design_studio"
+    build_dir = server_data_dir / "02_build_line"
+    assert (design_dir / "BEAM-AI-01_model_spec.json").exists()
+    assert (design_dir / "BEAM-AI-01_design_results.json").exists()
+    assert (design_dir / "BEAM-AI-01_calculation_sheet.md").exists()
+    assert (build_dir / "BEAM-AI-01_fea_results.json").exists()
+    assert (build_dir / "BEAM-AI-01_bmd_sfd.png").exists()
+
+    deliv = httpx.get(f"{BASE_URL}/api/deliverables/BEAM-AI-01", timeout=5.0).json()
+    assert deliv["qa_summary"]["passed"] is True
+    assert len(deliv["artifacts"]) >= 5
+
+    approve_resp = httpx.post(f"{BASE_URL}/api/approve", timeout=5.0)
+    assert approve_resp.status_code == 200
+    final_state = httpx.get(f"{BASE_URL}/api/state", timeout=5.0).json()
+    assert final_state["stage"] == "shipped"
+
+    ship_dir = server_data_dir / "03_ready_to_ship"
+    assert (ship_dir / "BEAM-AI-01_model_spec.json").exists()
+    assert (ship_dir / "BEAM-AI-01_fea_results.json").exists()
+    assert (ship_dir / "BEAM-AI-01_design_results.json").exists()
+    assert (ship_dir / "BEAM-AI-01_bmd_sfd.png").exists()
+

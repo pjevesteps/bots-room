@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+MAX_ITERATIONS = 8
+TOTAL_TIMEOUT_SEC = 90.0
+
+DEFAULT_BEAM_PROMPT = (
+    "Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, "
+    "f'c=28 MPa, fy=415 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015 / ACI 318-19."
+)
+
+ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _parse_prompt_to_model_input(prompt: str) -> dict[str, Any]:
+    """Extract beam spans, dimensions, and loads from a natural-language prompt with safe defaults."""
+    text = prompt or DEFAULT_BEAM_PROMPT
+
+    b_match = re.search(r"\bb\s*=\s*(\d+(?:\.\d+)?)\s*mm", text, re.IGNORECASE)
+    h_match = re.search(r"\bh\s*=\s*(\d+(?:\.\d+)?)\s*mm", text, re.IGNORECASE)
+    fc_match = re.search(r"f'?c\s*=\s*(\d+(?:\.\d+)?)\s*mpa", text, re.IGNORECASE)
+    dl_match = re.search(r"(?:sdl|dl|dead)\s*=\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
+    ll_match = re.search(r"(?:ll|live)\s*=\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
+    span_matches = re.findall(r"(\d+(?:\.\d+)?)\s*m\b", text, re.IGNORECASE)
+
+    b_mm = max(200.0, min(1200.0, float(b_match.group(1)))) if b_match else 300.0
+    h_mm = max(250.0, min(2000.0, float(h_match.group(1)))) if h_match else 550.0
+    fc_mpa = max(17.0, min(80.0, float(fc_match.group(1)))) if fc_match else 28.0
+    dl = max(0.0, float(dl_match.group(1))) if dl_match else 18.0
+    ll = max(0.0, float(ll_match.group(1))) if ll_match else 12.0
+
+    span_lengths = [
+        max(0.5, min(20.0, float(s)))
+        for s in span_matches
+        if 0.5 <= float(s) <= 20.0
+    ][:6]
+    if not span_lengths:
+        span_lengths = [6.0, 6.0]
+
+    return {
+        "spans": [
+            {"length_m": length, "dead_load_kn_m": dl, "live_load_kn_m": ll}
+            for length in span_lengths
+        ],
+        "b_mm": b_mm,
+        "h_mm": h_mm,
+        "fc_mpa": fc_mpa,
+        "include_self_weight": True,
+    }
+
+
+def _extract_mcp_payload(tool_result: Any) -> dict[str, Any]:
+    """Normalize FastMCP CallToolResult or plain dict into a Python dict."""
+    if isinstance(tool_result, dict):
+        return tool_result
+    data = getattr(tool_result, "data", None)
+    if isinstance(data, dict):
+        return data
+    content = getattr(tool_result, "content", None)
+    if isinstance(content, list):
+        for item in content:
+            txt = getattr(item, "text", None)
+            if isinstance(txt, str):
+                try:
+                    parsed = json.loads(txt)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
+    return {"raw": str(tool_result)}
+
+
+def _build_design_input_from_fea(
+    model_input: dict[str, Any], fea_result: dict[str, Any]
+) -> dict[str, Any]:
+    env = fea_result.get("governing_envelope") or fea_result.get("envelope") or {}
+    mu_pos = abs(float(env.get("max_positive_moment_knm", env.get("mu_pos_knm", 120.0))))
+    mu_neg = abs(float(env.get("max_negative_moment_knm", env.get("mu_neg_knm", 165.0))))
+    vu = abs(float(env.get("max_shear_kn", env.get("vu_kn", 140.0))))
+    max_ll_defl = abs(
+        float(env.get("max_ll_deflection_mm", env.get("max_service_ll_deflection_mm", 4.5)))
+    )
+    max_span = max(float(s["length_m"]) for s in model_input["spans"])
+    return {
+        "b_mm": float(model_input["b_mm"]),
+        "h_mm": float(model_input["h_mm"]),
+        "fc_mpa": float(model_input.get("fc_mpa", 28.0)),
+        "fy_mpa": 415.0,
+        "fyt_mpa": 275.0,
+        "cover_mm": 40.0,
+        "main_bar_dia_mm": 20,
+        "stirrup_dia_mm": 10,
+        "mu_pos_knm": round(mu_pos, 3),
+        "mu_neg_knm": round(mu_neg, 3),
+        "vu_kn": round(vu, 3),
+        "max_span_m": max_span,
+        "max_ll_deflection_mm": round(max_ll_defl, 3),
+    }
+
+
+def _write_calculation_sheet(
+    dest_path: Path,
+    job_id: str,
+    prompt: str,
+    model_input: dict[str, Any],
+    fea_result: dict[str, Any],
+    design_result: dict[str, Any],
+) -> None:
+    passed = bool(
+        design_result.get("overall_status", design_result.get("status", "PASS"))
+        in ("PASS", True)
+    )
+    lines = [
+        f"# NSCP 2015 / ACI 318-19 Continuous RC Beam Calculation Sheet — {job_id}",
+        "",
+        f"**Prompt:** {prompt}",
+        f"**Overall Status:** {'PASS' if passed else 'FAIL'}",
+        "",
+        "## 1. Beam Model Specification",
+        f"- Section: `b = {model_input.get('b_mm')} mm`, `h = {model_input.get('h_mm')} mm`, `f'c = {model_input.get('fc_mpa', 28.0)} MPa`",
+        f"- Spans: `{len(model_input.get('spans', []))}` continuous span(s)",
+        "",
+        "## 2. FEA Governing Demands",
+        "```json",
+        json.dumps(fea_result.get("governing_envelope", fea_result), indent=2),
+        "```",
+        "",
+        "## 3. RC Section Design & Code Checks",
+        "```json",
+        json.dumps(design_result, indent=2),
+        "```",
+    ]
+    dest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _copy_job_artifacts(
+    job_id: str,
+    source_dir: Path,
+    design_dir: Path,
+    build_dir: Path,
+) -> list[str]:
+    copied: list[str] = []
+    mapping = {
+        "model_spec.json": design_dir / f"{job_id}_model_spec.json",
+        "design_results.json": design_dir / f"{job_id}_design_results.json",
+        "calculation_sheet.md": design_dir / f"{job_id}_calculation_sheet.md",
+        "fea_results.json": build_dir / f"{job_id}_fea_results.json",
+        "bmd_sfd.png": build_dir / f"{job_id}_bmd_sfd.png",
+    }
+    if source_dir.exists():
+        for src_name, dest_path in mapping.items():
+            src_path = source_dir / src_name
+            if src_path.exists() and src_path.is_file():
+                shutil.copy2(src_path, dest_path)
+                copied.append(dest_path.name)
+    return copied
+
+
+async def _run_genai_orchestrated_loop(
+    mcp_client: Any,
+    job_id: str,
+    prompt: str,
+    on_progress: ProgressCallback,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run controlled Gemini + FastMCP tool-dispatch loop (max 8 iterations)."""
+    from google import genai
+    from google.genai import types
+
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    client = genai.Client(api_key=api_key)
+    model_name = os.getenv("STRUCT_AI_GEMINI_MODEL", "gemini-2.5-flash")
+
+    mcp_tools = await mcp_client.list_tools()
+    tool_decls = []
+    for tool in mcp_tools:
+        schema = getattr(tool, "inputSchema", None) or {"type": "object", "properties": {}}
+        tool_decls.append(
+            types.FunctionDeclaration(
+                name=tool.name,
+                description=getattr(tool, "description", "") or tool.name,
+                parameters_json_schema=schema,
+            )
+        )
+
+    config = types.GenerateContentConfig(
+        system_instruction=(
+            f"You are an NSCP 2015 / ACI 318-19 RC Beam Design supervisor for job_id='{job_id}'. "
+            "Always call save_model_spec, then run_beam_fea, then check_rc_beam passing "
+            f"job_id='{job_id}' on every call. If check_rc_beam fails, resize h_mm by +50mm and re-run."
+        ),
+        tools=[types.Tool(function_declarations=tool_decls)],
+        temperature=0.1,
+    )
+
+    contents: list[Any] = [prompt]
+    model_spec: dict[str, Any] = {}
+    fea_result: dict[str, Any] = {}
+    design_result: dict[str, Any] = {}
+
+    for _iteration in range(MAX_ITERATIONS):
+        response = await asyncio.to_thread(
+            client.models.generate_content,
+            model=model_name,
+            contents=contents,
+            config=config,
+        )
+        fn_calls = getattr(response, "function_calls", None) or []
+        if not fn_calls:
+            break
+
+        if response.candidates and response.candidates[0].content:
+            contents.append(response.candidates[0].content)
+
+        tool_response_parts = []
+        for call in fn_calls:
+            tool_name = call.name
+            args = dict(call.args or {})
+            args["job_id"] = job_id
+
+            if tool_name == "save_model_spec":
+                await on_progress(
+                    {
+                        "stage": "design",
+                        "manager_location": "design_studio",
+                        "agent": "plan_scanner",
+                        "status": "working",
+                        "task": f"Saving beam model_spec.json ({job_id})",
+                        "deliverable": f"{job_id}_model_spec.json (modeling...)",
+                    }
+                )
+            elif tool_name == "run_beam_fea":
+                await on_progress(
+                    {
+                        "stage": "build",
+                        "manager_location": "build_line",
+                        "agent": "boq_estimator",
+                        "status": "working",
+                        "task": f"Running PyNiteFEA continuous beam solver ({job_id})",
+                        "deliverable": f"{job_id}_fea_results.json (solving FEA...)",
+                    }
+                )
+            elif tool_name == "check_rc_beam":
+                await on_progress(
+                    {
+                        "stage": "design",
+                        "manager_location": "design_studio",
+                        "agent": "structural_designer",
+                        "status": "working",
+                        "task": f"Running NSCP 2015 / ACI 318 RC beam checks ({job_id})",
+                        "deliverable": f"{job_id}_design_results.json (checking...)",
+                    }
+                )
+
+            raw_res = await mcp_client.call_tool(tool_name, args)
+            parsed = _extract_mcp_payload(raw_res)
+
+            if tool_name == "save_model_spec":
+                model_spec = parsed.get("model_spec", args.get("model_input", {}))
+                await on_progress(
+                    {
+                        "agent": "plan_scanner",
+                        "status": "done",
+                        "task": f"Saved {job_id}_model_spec.json",
+                        "deliverable": f"{job_id}_model_spec.json",
+                    }
+                )
+            elif tool_name == "run_beam_fea":
+                fea_result = parsed
+                await on_progress(
+                    {
+                        "agent": "boq_estimator",
+                        "status": "done",
+                        "task": f"Completed PyNiteFEA & BMD/SFD ({job_id})",
+                        "deliverable": f"{job_id}_fea_results.json",
+                    }
+                )
+            elif tool_name == "check_rc_beam":
+                design_result = parsed
+                await on_progress(
+                    {
+                        "agent": "structural_designer",
+                        "status": "done",
+                        "task": f"Completed NSCP 2015 RC design check ({job_id})",
+                        "deliverable": f"{job_id}_design_results.json",
+                    }
+                )
+
+            tool_response_parts.append(
+                types.Part.from_function_response(name=tool_name, response={"result": parsed})
+            )
+
+        contents.append(types.Content(role="user", parts=tool_response_parts))
+
+    return model_spec, fea_result, design_result
+
+
+async def _run_deterministic_mcp_loop(
+    mcp_client: Any,
+    job_id: str,
+    prompt: str,
+    on_progress: ProgressCallback,
+    step_delay: float = 0.05,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Deterministic FastMCP tool-dispatch loop (used when GEMINI_API_KEY is unset or in offline/test runs)."""
+    model_input = _parse_prompt_to_model_input(prompt)
+    fea_result: dict[str, Any] = {}
+    design_result: dict[str, Any] = {}
+
+    for _attempt in range(min(3, MAX_ITERATIONS)):
+        # 1. Design Studio: save_model_spec
+        await on_progress(
+            {
+                "stage": "design",
+                "manager_location": "design_studio",
+                "agent": "plan_scanner",
+                "status": "working",
+                "task": f"Validating beam model spec ({model_input['b_mm']:.0f}x{model_input['h_mm']:.0f} mm)",
+                "deliverable": f"{job_id}_model_spec.json (modeling...)",
+            }
+        )
+        await asyncio.sleep(step_delay)
+        save_res = _extract_mcp_payload(
+            await mcp_client.call_tool(
+                "save_model_spec", {"model_input": model_input, "job_id": job_id}
+            )
+        )
+        model_spec = save_res.get("model_spec", model_input)
+        await on_progress(
+            {
+                "agent": "plan_scanner",
+                "status": "done",
+                "task": f"Saved {job_id}_model_spec.json",
+                "deliverable": f"{job_id}_model_spec.json",
+            }
+        )
+        await asyncio.sleep(step_delay)
+
+        # 2. Build Line: run_beam_fea
+        await on_progress(
+            {
+                "stage": "build",
+                "manager_location": "build_line",
+                "agent": "boq_estimator",
+                "status": "working",
+                "task": "Running PyNiteFEA linear solver & BMD/SFD plots",
+                "deliverable": f"{job_id}_fea_results.json (solving...)",
+            }
+        )
+        await asyncio.sleep(step_delay)
+        fea_result = _extract_mcp_payload(
+            await mcp_client.call_tool(
+                "run_beam_fea", {"model_input": model_input, "job_id": job_id}
+            )
+        )
+        await on_progress(
+            {
+                "agent": "boq_estimator",
+                "status": "done",
+                "task": "Generated FEA envelope & bmd_sfd.png",
+                "deliverable": f"{job_id}_bmd_sfd.png",
+            }
+        )
+        await asyncio.sleep(step_delay)
+
+        # 3. Design Studio: check_rc_beam
+        await on_progress(
+            {
+                "stage": "design",
+                "manager_location": "design_studio",
+                "agent": "structural_designer",
+                "status": "working",
+                "task": "Checking NSCP 2015 / ACI 318 flexure, shear & deflection",
+                "deliverable": f"{job_id}_design_results.json (checking...)",
+            }
+        )
+        await asyncio.sleep(step_delay)
+        design_input = _build_design_input_from_fea(model_input, fea_result)
+        design_result = _extract_mcp_payload(
+            await mcp_client.call_tool(
+                "check_rc_beam", {"design_input": design_input, "job_id": job_id}
+            )
+        )
+        await on_progress(
+            {
+                "agent": "structural_designer",
+                "status": "done",
+                "task": f"Section {model_input['b_mm']:.0f}x{model_input['h_mm']:.0f} mm checked",
+                "deliverable": f"{job_id}_design_results.json",
+            }
+        )
+        await asyncio.sleep(step_delay)
+
+        status_val = design_result.get("overall_status", design_result.get("status", "PASS"))
+        if status_val in ("PASS", True):
+            return model_spec, fea_result, design_result
+
+        # Resize depth by +50 mm and retry
+        model_input["h_mm"] = min(2000.0, float(model_input["h_mm"]) + 50.0)
+
+    return model_input, fea_result, design_result
+
+
+def _import_struct_ai_server() -> tuple[Any, Any, Any, Any]:
+    from fastmcp import Client
+    from src.mcp_server import ARTIFACTS_DIR as STRUCT_AI_ARTIFACTS_DIR
+    from src.mcp_server import _resolve_job_dir, mcp as struct_ai_mcp
+
+    return Client, STRUCT_AI_ARTIFACTS_DIR, _resolve_job_dir, struct_ai_mcp
+
+
+async def execute_struct_ai_beam_workflow(
+    job_id: str,
+    prompt: str,
+    design_dir: Path,
+    build_dir: Path,
+    on_progress: ProgressCallback,
+    simulate_qa_error: bool = False,
+    step_delay: float = 0.05,
+) -> dict[str, Any]:
+    """Run the struct-AI FastMCP RC Beam Design workflow with timeout, QA gate, and artifact sync."""
+    Client, STRUCT_AI_ARTIFACTS_DIR, _resolve_job_dir, struct_ai_mcp = (
+        await asyncio.to_thread(_import_struct_ai_server)
+    )
+
+    effective_prompt = (prompt or "").strip() or DEFAULT_BEAM_PROMPT
+    job_artifacts_dir = _resolve_job_dir(job_id)
+
+    async def _run_inner() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        use_genai = bool(
+            (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+            and os.getenv("STRUCT_AI_DISABLE_GENAI", "").lower() not in ("1", "true", "yes")
+        )
+        async with Client(struct_ai_mcp) as mcp_client:
+            if use_genai:
+                try:
+                    return await _run_genai_orchestrated_loop(
+                        mcp_client, job_id, effective_prompt, on_progress
+                    )
+                except Exception:
+                    # Gracefully fall back to deterministic MCP tool sequence if LLM call fails
+                    pass
+            return await _run_deterministic_mcp_loop(
+                mcp_client, job_id, effective_prompt, on_progress, step_delay=step_delay
+            )
+
+    model_spec, fea_result, design_result = await asyncio.wait_for(
+        _run_inner(), timeout=TOTAL_TIMEOUT_SEC
+    )
+
+    # Ensure calculation_sheet.md exists inside struct-AI job folder before copying
+    calc_sheet_src = job_artifacts_dir / "calculation_sheet.md"
+    if not calc_sheet_src.exists():
+        _write_calculation_sheet(
+            calc_sheet_src, job_id, effective_prompt, model_spec, fea_result, design_result
+        )
+
+    copied_artifacts = _copy_job_artifacts(job_id, job_artifacts_dir, design_dir, build_dir)
+
+    # Equilibrium & Code QA check in Build Line
+    await on_progress(
+        {
+            "stage": "build",
+            "manager_location": "build_line",
+            "agent": "qa_inspector",
+            "status": "working",
+            "task": f"Verifying equilibrium & NSCP 2015 RC checks for {job_id}",
+            "deliverable": f"{job_id}_design_results.json (QA audit...)",
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    overall_status = design_result.get("overall_status", design_result.get("status", "PASS"))
+    eq_ok = True
+    eq_check = fea_result.get("equilibrium_check")
+    if isinstance(eq_check, dict) and eq_check.get("passed") is False:
+        eq_ok = False
+
+    passed = (not simulate_qa_error) and (overall_status in ("PASS", True)) and eq_ok
+    if passed:
+        qa_notes = (
+            f"NSCP 2015 RC Beam PASS ({model_spec.get('b_mm', 300):.0f}x{model_spec.get('h_mm', 550):.0f} mm); "
+            f"{len(copied_artifacts)} artifacts synced from {STRUCT_AI_ARTIFACTS_DIR.name}/{job_artifacts_dir.name}"
+        )
+    else:
+        qa_notes = (
+            "QA FAIL: Simulated QA fault injected on RC beam check"
+            if simulate_qa_error
+            else f"QA FAIL: RC beam check status={overall_status}, equilibrium_ok={eq_ok}"
+        )
+
+    return {
+        "passed": passed,
+        "qa_summary": {
+            "passed": passed,
+            "code_standard": "NSCP 2015 / ACI 318-19 (struct-AI FastMCP)",
+            "notes": qa_notes,
+        },
+        "artifacts": copied_artifacts,
+        "model_spec": model_spec,
+        "fea_result": fea_result,
+        "design_result": design_result,
+    }

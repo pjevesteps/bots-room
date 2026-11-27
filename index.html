@@ -570,6 +570,7 @@
 
     <div class="controls">
       <button id="btn-run" type="button">▶ Run Pipeline</button>
+      <button id="btn-beam-ai" type="button" style="background:#5b21b6;border-color:#8b5cf6;color:#ede9fe;">⚡ Beam AI Agent</button>
       <button id="btn-qa-error" type="button">⚠ Inject QA Error</button>
       <button id="btn-inspect" type="button">📋 Inspect Package</button>
       <button id="btn-approve" type="button" disabled>✓ Approve Deliverable</button>
@@ -752,6 +753,7 @@
       const bridgeStatusEl = document.getElementById("bridge-status");
       const stageBadgeEl = document.getElementById("stage-badge");
       const btnRun = document.getElementById("btn-run");
+      const btnBeamAi = document.getElementById("btn-beam-ai");
       const btnQaError = document.getElementById("btn-qa-error");
       const btnInspect = document.getElementById("btn-inspect");
       const btnApprove = document.getElementById("btn-approve");
@@ -1046,7 +1048,7 @@
       }
 
       // API Trigger Helpers
-      async function triggerPipeline(simulateQaError) {
+      async function triggerPipeline(simulateQaError, mode = "office_bridge", prompt = "") {
         const projectId = nextProjectId();
         playTone(520, 0.06, "square");
         if (!wsConnected) {
@@ -1054,13 +1056,16 @@
           return;
         }
         try {
+          const body = {
+            project_id: projectId,
+            simulate_qa_error: simulateQaError,
+            mode
+          };
+          if (prompt) body.prompt = prompt;
           const res = await fetch("/api/run", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              project_id: projectId,
-              simulate_qa_error: simulateQaError
-            })
+            body: JSON.stringify(body)
           });
           if (!res.ok) {
             const err = await res.json().catch(() => ({}));
@@ -1117,19 +1122,29 @@
             </ul>
           `;
         } else if (propKey === "arcade") {
-          modalTitle.textContent = "🕹 Retro Arcade — Dry-Run Stress Test Simulator";
+          modalTitle.textContent = "🕹 Retro Arcade — Dry-Run & Beam AI Simulator";
           modalBody.innerHTML = `
-            <p>Launch deterministic dry-run scenarios to verify the multi-agent pipeline and QA gate:</p>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
-              <button id="arcade-pass" type="button" style="background:#1d4ed8;border-color:#3b82f6;">▶ Launch Clean Pass Run</button>
-              <button id="arcade-fail" type="button" style="background:#7f1d1d;border-color:#ef4444;">⚠ Launch QA Fault Injection</button>
+            <p>Launch deterministic dry-run scenarios or an NSCP 2015 RC Beam AI (<code>struct_ai_beam</code>) design run:</p>
+            <label for="arcade-beam-prompt" style="display:block;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">RC Beam Design Prompt (NSCP 2015 / ACI 318-19):</label>
+            <textarea id="arcade-beam-prompt" rows="2" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-family:var(--mono);font-size:11px;margin-bottom:10px;">Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015.</textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+              <button id="arcade-pass" type="button" style="background:#1d4ed8;border-color:#3b82f6;">▶ Office Bridge Pass</button>
+              <button id="arcade-beam-ai" type="button" style="background:#5b21b6;border-color:#8b5cf6;color:#ede9fe;">⚡ Launch Beam AI Agent</button>
+              <button id="arcade-fail" type="button" style="background:#7f1d1d;border-color:#ef4444;">⚠ QA Fault Injection</button>
             </div>
           `;
           setTimeout(() => {
             const pBtn = document.getElementById("arcade-pass");
+            const bBtn = document.getElementById("arcade-beam-ai");
             const fBtn = document.getElementById("arcade-fail");
-            if (pBtn) pBtn.onclick = () => { closeModal(); triggerPipeline(false); };
-            if (fBtn) fBtn.onclick = () => { closeModal(); triggerPipeline(true); };
+            const promptEl = document.getElementById("arcade-beam-prompt");
+            if (pBtn) pBtn.onclick = () => { closeModal(); triggerPipeline(false, "office_bridge"); };
+            if (bBtn) bBtn.onclick = () => {
+              const pText = promptEl ? promptEl.value.trim() : "";
+              closeModal();
+              triggerPipeline(false, "struct_ai_beam", pText);
+            };
+            if (fBtn) fBtn.onclick = () => { closeModal(); triggerPipeline(true, "office_bridge"); };
           }, 0);
         } else if (propKey === "vending") {
           const q = appState.quota || { model: "gemini-2.5-pro", tokens_used: 0, tokens_limit: 250000, requests_used: 0, requests_limit: 500 };
@@ -1245,8 +1260,13 @@
       }
 
       // Wire Controls
-      btnRun.addEventListener("click", () => triggerPipeline(false));
-      btnQaError.addEventListener("click", () => triggerPipeline(true));
+      btnRun.addEventListener("click", () => triggerPipeline(false, "office_bridge"));
+      btnBeamAi.addEventListener("click", () => triggerPipeline(
+        false,
+        "struct_ai_beam",
+        "Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015."
+      ));
+      btnQaError.addEventListener("click", () => triggerPipeline(true, "office_bridge"));
       btnInspect.addEventListener("click", () => openReviewModal());
       btnApprove.addEventListener("click", () => triggerApprove());
       btnModalApprove.addEventListener("click", async () => {

@@ -9,12 +9,13 @@ import shutil
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from workers.struct_ai_worker import DEFAULT_BEAM_PROMPT, execute_struct_ai_beam_workflow
 from workers.structural_bridge import (
     get_backend_url,
     probe_backend,
@@ -282,8 +283,102 @@ def _extract_bom_rows(project_id: str) -> list[dict[str, Any]]:
     return rows
 
 
-async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None:
+async def run_pipeline(
+    project_id: str,
+    simulate_qa_error: bool = False,
+    mode: str = "office_bridge",
+    prompt: str = "",
+) -> None:
     try:
+        # Yield once so POST /api/run flushes its HTTP 200 response immediately
+        await asyncio.sleep(0)
+        if mode == "struct_ai_beam":
+            state = load_state_from_disk()
+            state["project_id"] = project_id
+            state["stage"] = "design"
+            state["manager_location"] = "design_studio"
+            state["requires_human_approval"] = False
+            state["active_deliverable"] = f"{project_id} — struct-AI RC Beam Design"
+            for key, agent in state["agents"].items():
+                if key == "manager":
+                    agent["status"] = "working"
+                    agent["task"] = f"Dispatching {project_id} to struct-AI FastMCP"
+                else:
+                    agent["status"] = "idle"
+                    agent["task"] = "Standby for struct-AI MCP tool call"
+            append_log(
+                state,
+                "manager",
+                f"Started struct_ai_beam workflow for {project_id}",
+                "info",
+            )
+            await commit_and_broadcast(state)
+
+            async def _on_struct_ai_progress(event: dict[str, Any]) -> None:
+                if "stage" in event:
+                    state["stage"] = event["stage"]
+                if "manager_location" in event:
+                    state["manager_location"] = event["manager_location"]
+                if "deliverable" in event:
+                    state["active_deliverable"] = event["deliverable"]
+                agent_key = event.get("agent")
+                if agent_key and agent_key in state["agents"]:
+                    if "status" in event:
+                        state["agents"][agent_key]["status"] = event["status"]
+                    if "task" in event:
+                        state["agents"][agent_key]["task"] = event["task"]
+                    if event.get("status") == "done":
+                        state["quota"]["tokens_used"] += 1250
+                        state["quota"]["requests_used"] += 1
+                    append_log(
+                        state,
+                        agent_key,
+                        event.get("task", "Updated status"),
+                        "success" if event.get("status") == "done" else "info",
+                    )
+                await commit_and_broadcast(state)
+
+            beam_res = await execute_struct_ai_beam_workflow(
+                job_id=project_id,
+                prompt=prompt or DEFAULT_BEAM_PROMPT,
+                design_dir=DESIGN_DIR,
+                build_dir=BUILD_DIR,
+                on_progress=_on_struct_ai_progress,
+                simulate_qa_error=simulate_qa_error,
+                step_delay=PIPELINE_STEP_DELAY,
+            )
+            state["qa_summary"] = beam_res["qa_summary"]
+            if not beam_res["passed"]:
+                state["stage"] = "qa_blocked"
+                state["requires_human_approval"] = False
+                state["agents"]["qa_inspector"]["status"] = "alert"
+                state["agents"]["qa_inspector"]["task"] = beam_res["qa_summary"]["notes"]
+                state["agents"]["manager"]["status"] = "alert"
+                state["agents"]["manager"]["task"] = "RC beam pipeline halted at QA gate"
+                state["active_deliverable"] = f"{project_id} RC Beam (QA BLOCKED)"
+                append_log(state, "qa_inspector", beam_res["qa_summary"]["notes"], "error")
+                await commit_and_broadcast(state)
+                return
+
+            state["agents"]["qa_inspector"]["status"] = "done"
+            state["agents"]["qa_inspector"]["task"] = beam_res["qa_summary"]["notes"]
+            state["stage"] = "awaiting_approval"
+            state["manager_location"] = "lounge"
+            state["requires_human_approval"] = True
+            state["agents"]["manager"]["status"] = "waiting"
+            state["agents"]["manager"]["task"] = f"Awaiting human approval to ship {project_id}"
+            state["active_deliverable"] = (
+                f"{project_id} RC Beam Package ({len(beam_res['artifacts'])} files ready)"
+            )
+            append_log(
+                state,
+                "manager",
+                f"struct-AI RC beam design passed QA for {project_id}. Awaiting sign-off in Lounge.",
+                "warn",
+            )
+            await commit_and_broadcast(state)
+            return
+
         bridge_connected = await probe_backend()
         state = load_state_from_disk()
         state["bridge_connected"] = bridge_connected
@@ -467,6 +562,8 @@ async def run_pipeline(project_id: str, simulate_qa_error: bool = False) -> None
 class RunRequest(BaseModel):
     project_id: str = Field(..., min_length=1, max_length=64)
     simulate_qa_error: bool = False
+    mode: Literal["office_bridge", "struct_ai_beam"] = "office_bridge"
+    prompt: str = ""
 
 
 class ResetRequest(BaseModel):
@@ -567,7 +664,12 @@ async def trigger_run(req: RunRequest) -> dict[str, Any]:
     await pipeline_lock.acquire()
     try:
         active_task = asyncio.create_task(
-            run_pipeline(req.project_id, req.simulate_qa_error)
+            run_pipeline(
+                req.project_id,
+                req.simulate_qa_error,
+                mode=req.mode,
+                prompt=req.prompt,
+            )
         )
     except Exception:
         pipeline_lock.release()
