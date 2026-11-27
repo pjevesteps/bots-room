@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -45,11 +46,14 @@ def _start_bots_room_server(
     data_dir: Path,
     port: int,
     structural_backend_url: str,
+    structural_office_url: str | None = None,
 ) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
     env["BOTS_ROOM_DATA_DIR"] = str(data_dir)
     env["PIPELINE_STEP_DELAY"] = "0.05"
     env["STRUCTURAL_BACKEND_URL"] = structural_backend_url
+    if structural_office_url is not None:
+        env["STRUCTURAL_OFFICE_URL"] = structural_office_url
     env["STRUCT_AI_DISABLE_GENAI"] = "1"
 
     proc = subprocess.Popen(
@@ -496,4 +500,190 @@ def test_struct_ai_beam_workflow(server_data_dir: Path) -> None:
     assert (ship_dir / "BEAM-AI-01_fea_results.json").exists()
     assert (ship_dir / "BEAM-AI-01_design_results.json").exists()
     assert (ship_dir / "BEAM-AI-01_bmd_sfd.png").exists()
+
+
+def test_structural_office_workflow(tmp_path: Path) -> None:
+    """
+    E2E test for mode='structural_office' (Building AI Agent) using a lightweight
+    ephemeral-port mock HTTP server bound to ('127.0.0.1', 0).
+    Verifies auto-resolve, footing clash merge, 01_design_studio summary,
+    02_build_line OBO/BOM/DXF exports, and lounge awaiting_approval gate.
+    """
+    state_flags = {"resolved": False, "merged": False}
+
+    def _current_analysis() -> dict[str, Any]:
+        beam_status = "PASS" if state_flags["resolved"] else "FAIL"
+        beam_dcr = 0.78 if state_flags["resolved"] else 1.24
+        clashes = [] if state_flags["merged"] else [{"node_a": 1, "node_b": 2, "overlap_m": 0.25}]
+        combined = [{"combined_id": "CF-1", "merged_node_ids": [1, 2]}] if state_flags["merged"] else []
+        return {
+            "generated_at": "2026-01-01T00:00:00Z",
+            "source": "internal_dsm",
+            "beam_designs": [{"member_id": 10, "status": beam_status, "governing_dcr": beam_dcr}],
+            "column_designs": [{"member_id": 1, "status": "PASS", "governing_dcr": 0.68}],
+            "footing_designs": [{"footing_tag": "F1", "status": "PASS", "governing_dcr": 0.62}],
+            "combined_footing_designs": combined,
+            "story_drifts": [{"floor_level": "2F", "status": "PASS"}],
+            "footing_clashes": clashes,
+            "footing_coverage_ratio": 0.28,
+        }
+
+    class MockOfficeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, code: int, content_type: str, raw: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/api/projects/DEMO-001":
+                self._send_json(
+                    200,
+                    {
+                        "project_info": {
+                            "project_id": "DEMO-001",
+                            "project_name": "Mock 3-Story RC Building",
+                            "location": "Manila, Philippines",
+                            "design_code": "NSCP 2015",
+                        },
+                        "levels": [
+                            {"id": "BASE", "elevation_m": 0.0},
+                            {"id": "2F", "elevation_m": 3.5},
+                            {"id": "ROOF", "elevation_m": 7.0},
+                        ],
+                        "structural_model": {
+                            "nodes": [{"node_id": 1}, {"node_id": 2}],
+                            "members": [
+                                {"member_id": 1, "member_type": "column"},
+                                {"member_id": 10, "member_type": "primary_beam"},
+                            ],
+                        },
+                        "foundation_system": "isolated_combined",
+                        "soil_investigation": {
+                            "allowable_bearing_kpa": 150.0,
+                            "soil_unit_weight_kn_m3": 18.0,
+                            "embedment_depth_m": 1.5,
+                            "subgrade_modulus_ks_kn_m3": 18000.0,
+                        },
+                        "analysis_design": _current_analysis(),
+                    },
+                )
+            elif self.path == "/api/projects/DEMO-001/reports/download/pdf":
+                self._send_bytes(200, "application/pdf", b"%PDF-1.4\n% Mock OBO Report\n%%EOF\n")
+            elif self.path == "/api/projects/DEMO-001/reports/download/bom-csv":
+                csv_bytes = (
+                    "Item_No,Description,Quantity,Unit,Total_Cost_PHP\n"
+                    "1.01,Structural Concrete,42.00,m3,294000.00\n"
+                ).encode("utf-8")
+                self._send_bytes(200, "text/csv", csv_bytes)
+            elif self.path == "/api/projects/DEMO-001/cad/download/dxf":
+                self._send_bytes(200, "application/dxf", b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")
+            else:
+                self._send_json(404, {"detail": f"Unknown path {self.path}"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/api/projects/DEMO-001/design/run":
+                self._send_json(200, _current_analysis())
+            elif self.path == "/api/projects/DEMO-001/design/auto-resolve":
+                state_flags["resolved"] = True
+                self._send_json(
+                    200,
+                    {
+                        "converged": True,
+                        "iterations_run": 1,
+                        "analysis_design": _current_analysis(),
+                    },
+                )
+            elif self.path == "/api/projects/DEMO-001/design/merge-footings":
+                state_flags["merged"] = True
+                self._send_json(200, _current_analysis())
+            else:
+                self._send_json(404, {"detail": f"Unknown POST {self.path}"})
+
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/api/projects/DEMO-001/design/soil-parameters":
+                self._send_json(200, _current_analysis())
+            else:
+                self._send_json(404, {"detail": f"Unknown PUT {self.path}"})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockOfficeHandler)
+    mock_port = httpd.server_address[1]
+    mock_url = f"http://127.0.0.1:{mock_port}"
+    mock_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    mock_thread.start()
+
+    office_data_dir = tmp_path / "office_agent_e2e"
+    office_proc = _start_bots_room_server(
+        data_dir=office_data_dir,
+        port=8768,
+        structural_backend_url="http://127.0.0.1:19999",
+        structural_office_url=mock_url,
+    )
+    office_bots_url = "http://127.0.0.1:8768"
+
+    try:
+        resp = httpx.post(
+            f"{office_bots_url}/api/run",
+            json={
+                "project_id": "DEMO-001",
+                "mode": "structural_office",
+                "prompt": "Run full 3D DSM analysis, auto-resolve failures, merge clashing footings, and export OBO package.",
+            },
+            timeout=5.0,
+        )
+        assert resp.status_code == 200
+
+        state = poll_until_stage("awaiting_approval", base_url=office_bots_url, timeout=25.0)
+        assert state["project_id"] == "DEMO-001"
+        assert state["manager_location"] == "lounge"
+        assert state["requires_human_approval"] is True
+        assert state["qa_summary"]["passed"] is True
+        assert state_flags["resolved"] is True
+        assert state_flags["merged"] is True
+
+        summary_path = office_data_dir / "01_design_studio" / "DEMO-001_building_summary.json"
+        assert summary_path.exists()
+        summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary_data["final_metrics"]["failing_count"] == 0
+        assert summary_data["final_metrics"]["remaining_clashes"] == 0
+
+        build_dir = office_data_dir / "02_build_line"
+        assert (build_dir / "DEMO-001_OBO_Calculation_Report.pdf").exists()
+        assert (build_dir / "DEMO-001_PNS49_BOM.csv").exists()
+        assert (build_dir / "DEMO-001_Structural_Plans.dxf").exists()
+
+        approve_resp = httpx.post(f"{office_bots_url}/api/approve", timeout=5.0)
+        assert approve_resp.status_code == 200
+        ship_dir = office_data_dir / "03_ready_to_ship"
+        assert (ship_dir / "DEMO-001_building_summary.json").exists()
+        assert (ship_dir / "DEMO-001_OBO_Calculation_Report.pdf").exists()
+    finally:
+        office_proc.terminate()
+        try:
+            office_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            office_proc.kill()
+            office_proc.wait(timeout=5)
+        httpd.shutdown()
+        httpd.server_close()
+        mock_thread.join(timeout=5)
+
 

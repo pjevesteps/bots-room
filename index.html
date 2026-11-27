@@ -571,6 +571,7 @@
     <div class="controls">
       <button id="btn-run" type="button">▶ Run Pipeline</button>
       <button id="btn-beam-ai" type="button" style="background:#5b21b6;border-color:#8b5cf6;color:#ede9fe;">⚡ Beam AI Agent</button>
+      <button id="btn-building-ai" type="button" style="background:#0f766e;border-color:#14b8a6;color:#ccfbf1;">🏢 Building AI Agent</button>
       <button id="btn-qa-error" type="button">⚠ Inject QA Error</button>
       <button id="btn-inspect" type="button">📋 Inspect Package</button>
       <button id="btn-approve" type="button" disabled>✓ Approve Deliverable</button>
@@ -754,6 +755,7 @@
       const stageBadgeEl = document.getElementById("stage-badge");
       const btnRun = document.getElementById("btn-run");
       const btnBeamAi = document.getElementById("btn-beam-ai");
+      const btnBuildingAi = document.getElementById("btn-building-ai");
       const btnQaError = document.getElementById("btn-qa-error");
       const btnInspect = document.getElementById("btn-inspect");
       const btnApprove = document.getElementById("btn-approve");
@@ -1048,8 +1050,8 @@
       }
 
       // API Trigger Helpers
-      async function triggerPipeline(simulateQaError, mode = "office_bridge", prompt = "") {
-        const projectId = nextProjectId();
+      async function triggerPipeline(simulateQaError, mode = "office_bridge", prompt = "", projectIdOverride = "") {
+        const projectId = (projectIdOverride || "").trim() || (mode === "structural_office" ? "DEMO-001" : nextProjectId());
         playTone(520, 0.06, "square");
         if (!wsConnected) {
           runOfflineSimulation(projectId, simulateQaError);
@@ -1122,27 +1124,43 @@
             </ul>
           `;
         } else if (propKey === "arcade") {
-          modalTitle.textContent = "🕹 Retro Arcade — Dry-Run & Beam AI Simulator";
+          modalTitle.textContent = "🕹 Retro Arcade — Dry-Run, Beam AI & Building AI Simulator";
           modalBody.innerHTML = `
-            <p>Launch deterministic dry-run scenarios or an NSCP 2015 RC Beam AI (<code>struct_ai_beam</code>) design run:</p>
+            <p>Launch deterministic dry-run scenarios, RC Beam AI (<code>struct_ai_beam</code>), or full Building AI (<code>structural_office</code>):</p>
             <label for="arcade-beam-prompt" style="display:block;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">RC Beam Design Prompt (NSCP 2015 / ACI 318-19):</label>
             <textarea id="arcade-beam-prompt" rows="2" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-family:var(--mono);font-size:11px;margin-bottom:10px;">Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015.</textarea>
+            <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;margin-bottom:10px;">
+              <label for="arcade-building-project-id" style="display:block;font-family:var(--mono);font-size:11px;color:#5eead4;margin-bottom:4px;">Building AI Project ID (Structural AI Office):</label>
+              <input id="arcade-building-project-id" type="text" value="DEMO-001" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-family:var(--mono);font-size:11px;margin-bottom:8px;" />
+              <label for="arcade-building-prompt" style="display:block;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">Building AI Engineering Prompt:</label>
+              <textarea id="arcade-building-prompt" rows="2" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-family:var(--mono);font-size:11px;">Run full 3D DSM analysis and NSCP 2015 RC design, auto-resolve failures, merge clashing footings, and export NBCP 302-5 OBO package.</textarea>
+            </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
               <button id="arcade-pass" type="button" style="background:#1d4ed8;border-color:#3b82f6;">▶ Office Bridge Pass</button>
               <button id="arcade-beam-ai" type="button" style="background:#5b21b6;border-color:#8b5cf6;color:#ede9fe;">⚡ Launch Beam AI Agent</button>
+              <button id="arcade-building-ai" type="button" style="background:#0f766e;border-color:#14b8a6;color:#ccfbf1;">🏢 Launch Building AI Agent</button>
               <button id="arcade-fail" type="button" style="background:#7f1d1d;border-color:#ef4444;">⚠ QA Fault Injection</button>
             </div>
           `;
           setTimeout(() => {
             const pBtn = document.getElementById("arcade-pass");
             const bBtn = document.getElementById("arcade-beam-ai");
+            const bldBtn = document.getElementById("arcade-building-ai");
             const fBtn = document.getElementById("arcade-fail");
             const promptEl = document.getElementById("arcade-beam-prompt");
+            const bldPidEl = document.getElementById("arcade-building-project-id");
+            const bldPromptEl = document.getElementById("arcade-building-prompt");
             if (pBtn) pBtn.onclick = () => { closeModal(); triggerPipeline(false, "office_bridge"); };
             if (bBtn) bBtn.onclick = () => {
               const pText = promptEl ? promptEl.value.trim() : "";
               closeModal();
               triggerPipeline(false, "struct_ai_beam", pText);
+            };
+            if (bldBtn) bldBtn.onclick = () => {
+              const pidText = bldPidEl ? bldPidEl.value.trim() || "DEMO-001" : "DEMO-001";
+              const bPrompt = bldPromptEl ? bldPromptEl.value.trim() : "";
+              closeModal();
+              triggerPipeline(false, "structural_office", bPrompt, pidText);
             };
             if (fBtn) fBtn.onclick = () => { closeModal(); triggerPipeline(true, "office_bridge"); };
           }, 0);
@@ -1265,6 +1283,12 @@
         false,
         "struct_ai_beam",
         "Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015."
+      ));
+      btnBuildingAi.addEventListener("click", () => triggerPipeline(
+        false,
+        "structural_office",
+        "Run full 3D DSM analysis and NSCP 2015 RC design, auto-resolve failures, merge clashing footings, and export NBCP 302-5 OBO package.",
+        "DEMO-001"
       ));
       btnQaError.addEventListener("click", () => triggerPipeline(true, "office_bridge"));
       btnInspect.addEventListener("click", () => openReviewModal());
