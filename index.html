@@ -550,6 +550,65 @@
       color: #d1fae5;
     }
     #btn-modal-approve:hover:not(:disabled) { background: #047857; }
+
+    /* Bookshelf Tabs & Prompt Cards */
+    .drawer-tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .drawer-tab {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .drawer-tab.active {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: rgba(78, 205, 196, 0.12);
+    }
+    .prompt-card {
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .prompt-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .prompt-card-title {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .prompt-card pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.4;
+    }
+    .btn-copy-prompt {
+      font-size: 10px;
+      padding: 3px 8px;
+      background: #1e293b;
+      border-color: #475569;
+    }
   </style>
 </head>
 <body>
@@ -1113,16 +1172,93 @@
       function openPropModal(propKey) {
         playTone(720, 0.05, "triangle");
         if (propKey === "bookshelf") {
-          modalTitle.textContent = "📚 Design Studio Bookshelf — Codes & Rates";
+          modalTitle.textContent = "📚 Design Studio Bookshelf — Codes, Rates & Agent Personas";
+          const personaPrompts = [
+            {
+              id: "reality-checker",
+              title: "🧐 Reality Checker (Equilibrium & NSCP 2015 QA)",
+              text: "REALITY CHECKER AUDIT: Default to NEEDS WORK until tool output proves (1) force equilibrium_check.passed == true, (2) As >= As_min minimum reinforcement, and (3) flexure, shear, and L/360 deflection DCR <= 1.0. Reject unverified claims and resize h_mm by +50mm if any check fails."
+            },
+            {
+              id: "technical-writer",
+              title: "📚 Technical Writer (Calculation Sheet Standard)",
+              text: "TECHNICAL WRITER FORMAT: Structure calculation_sheet.md with (1) Executive Summary table (section, f'c/fy, spans, PASS/FAIL badge), (2) Governing Load Combinations (1.4D, 1.2D+1.6L, Service 1.0L) & FEA envelope table, and (3) Auditable RC code check JSON."
+            },
+            {
+              id: "mcp-builder",
+              title: "🔌 MCP Builder (FastMCP Tool Contract)",
+              text: "MCP BUILDER STANDARD: Design unambiguous verb_noun tools with Pydantic/Zod boundary validation, job_id path isolation under artifacts/<job_id>/, stateless execution, and actionable structured error returns (never raw stack traces)."
+            },
+            {
+              id: "nscp-beam-preset",
+              title: "⚡ NSCP 2015 Continuous RC Beam Preset",
+              text: "Design a 3-span continuous RC beam (5.5 m + 6.5 m + 5.5 m), b=350 mm, h=600 mm, f'c=28 MPa, fy=415 MPa, SDL=20 kN/m, LL=14 kN/m per NSCP 2015 / ACI 318-19."
+            }
+          ];
+
           modalBody.innerHTML = `
-            <p>Active engineering standards &amp; prompt references used by Zone 1 and Zone 2 agents:</p>
-            <ul>
-              <li><strong>NSCP 2015</strong> — National Structural Code of the Philippines (Seismic Zone 4, SMRF detailing).</li>
-              <li><strong>ACI 318-19</strong> — Building Code Requirements for Structural Concrete (<code>f'c = 28 MPa</code>, <code>fy = 415 MPa</code>).</li>
-              <li><strong>DPWH Standard Unit Rates</strong> — Exterior Paint Finish: <code>PHP 425.00/sqm</code>; Interior Partition Paint: <code>PHP 360.00/sqm</code>.</li>
-              <li><strong>QA Audit Rule</strong> — Every wall paint line item must satisfy <code>Deductions_sqm &gt; 0</code> and <code>Gross - Deductions == Net</code>.</li>
-            </ul>
+            <div class="drawer-tabs">
+              <button id="tab-codes" class="drawer-tab active" type="button">📐 Codes &amp; Rates</button>
+              <button id="tab-personas" class="drawer-tab" type="button">🤖 Agent Personas &amp; Prompts</button>
+            </div>
+            <div id="bookshelf-panel-codes">
+              <p>Active engineering standards &amp; audit rules used by Zone 1 and Zone 2 agents:</p>
+              <ul>
+                <li><strong>NSCP 2015</strong> — National Structural Code of the Philippines (Seismic Zone 4, SMRF detailing).</li>
+                <li><strong>ACI 318-19</strong> — Building Code Requirements for Structural Concrete (<code>f'c = 28 MPa</code>, <code>fy = 415 MPa</code>).</li>
+                <li><strong>DPWH Standard Unit Rates</strong> — Exterior Paint Finish: <code>PHP 425.00/sqm</code>; Interior Partition Paint: <code>PHP 360.00/sqm</code>.</li>
+                <li><strong>QA Audit Rule</strong> — Every wall paint line item must satisfy <code>Deductions_sqm &gt; 0</code> and <code>Gross - Deductions == Net</code>.</li>
+              </ul>
+            </div>
+            <div id="bookshelf-panel-personas" style="display:none;max-height:56vh;overflow-y:auto;">
+              ${personaPrompts.map((p) => `
+                <div class="prompt-card">
+                  <div class="prompt-card-head">
+                    <span class="prompt-card-title">${escapeHtml(p.title)}</span>
+                    <button class="btn-copy-prompt" type="button" data-prompt-id="${escapeHtml(p.id)}">📋 Copy</button>
+                  </div>
+                  <pre id="prompt-text-${escapeHtml(p.id)}">${escapeHtml(p.text)}</pre>
+                </div>
+              `).join("")}
+            </div>
           `;
+
+          setTimeout(() => {
+            const tabCodes = document.getElementById("tab-codes");
+            const tabPersonas = document.getElementById("tab-personas");
+            const panelCodes = document.getElementById("bookshelf-panel-codes");
+            const panelPersonas = document.getElementById("bookshelf-panel-personas");
+            if (tabCodes && tabPersonas && panelCodes && panelPersonas) {
+              tabCodes.onclick = () => {
+                tabCodes.classList.add("active");
+                tabPersonas.classList.remove("active");
+                panelCodes.style.display = "block";
+                panelPersonas.style.display = "none";
+              };
+              tabPersonas.onclick = () => {
+                tabPersonas.classList.add("active");
+                tabCodes.classList.remove("active");
+                panelPersonas.style.display = "block";
+                panelCodes.style.display = "none";
+              };
+            }
+            modalBody.querySelectorAll(".btn-copy-prompt").forEach((btn) => {
+              btn.addEventListener("click", async () => {
+                const pid = btn.getAttribute("data-prompt-id");
+                const pre = document.getElementById(`prompt-text-${pid}`);
+                const txt = pre ? pre.textContent : "";
+                try {
+                  if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(txt);
+                  }
+                  btn.textContent = "✓ Copied";
+                  setTimeout(() => { btn.textContent = "📋 Copy"; }, 1400);
+                } catch (_err) {
+                  btn.textContent = "✓ Ready";
+                }
+              });
+            });
+          }, 0);
         } else if (propKey === "arcade") {
           modalTitle.textContent = "🕹 Retro Arcade — Dry-Run, Beam AI & Building AI Simulator";
           modalBody.innerHTML = `

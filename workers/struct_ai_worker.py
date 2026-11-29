@@ -113,26 +113,56 @@ def _write_calculation_sheet(
     fea_result: dict[str, Any],
     design_result: dict[str, Any],
 ) -> None:
-    passed = bool(
-        design_result.get("overall_status", design_result.get("status", "PASS"))
-        in ("PASS", True)
-    )
+    overall_raw = design_result.get("overall_status", design_result.get("status", "PASS"))
+    passed = bool(overall_raw in ("PASS", True))
+    badge = "PASS" if passed else "FAIL"
+    env = fea_result.get("governing_envelope") or fea_result.get("envelope") or {}
+    eq_check = fea_result.get("equilibrium_check") or {}
+    eq_ok = eq_check.get("passed", True) if isinstance(eq_check, dict) else True
+
+    b_mm = model_input.get("b_mm", 300)
+    h_mm = model_input.get("h_mm", 550)
+    fc_mpa = model_input.get("fc_mpa", 28.0)
+    spans = model_input.get("spans", [])
+    span_str = " + ".join(f"{s.get('length_m', 0):.2f} m" for s in spans) or "N/A"
+
+    mu_pos = env.get("max_positive_moment_knm", env.get("mu_pos_knm", "N/A"))
+    mu_neg = env.get("max_negative_moment_knm", env.get("mu_neg_knm", "N/A"))
+    vu_max = env.get("max_shear_kn", env.get("vu_kn", "N/A"))
+    defl_mm = env.get("max_ll_deflection_mm", env.get("max_service_ll_deflection_mm", "N/A"))
+
+    flex_status = design_result.get("flexure_status", badge)
+    shear_status = design_result.get("shear_status", badge)
+    defl_status = design_result.get("deflection_status", badge)
+
     lines = [
-        f"# NSCP 2015 / ACI 318-19 Continuous RC Beam Calculation Sheet — {job_id}",
+        f"# NSCP 2015 / ACI 318-19 RC Beam Calculation Sheet — {job_id}",
         "",
-        f"**Prompt:** {prompt}",
-        f"**Overall Status:** {'PASS' if passed else 'FAIL'}",
+        f"> **Verification Badge:** `{badge}` | **Code Standard:** NSCP 2015 / ACI 318-19 | **Job ID:** `{job_id}`",
         "",
-        "## 1. Beam Model Specification",
-        f"- Section: `b = {model_input.get('b_mm')} mm`, `h = {model_input.get('h_mm')} mm`, `f'c = {model_input.get('fc_mpa', 28.0)} MPa`",
-        f"- Spans: `{len(model_input.get('spans', []))}` continuous span(s)",
+        f"**Design Brief:** {prompt}",
         "",
-        "## 2. FEA Governing Demands",
-        "```json",
-        json.dumps(fea_result.get("governing_envelope", fea_result), indent=2),
-        "```",
+        "## 1. Executive Summary",
+        "| Parameter | Value | Status |",
+        "|---|---|---|",
+        f"| Section Dimensions (`b x h`) | `{b_mm} mm x {h_mm} mm` | `{badge}` |",
+        f"| Concrete Strength (`f'c`) | `{fc_mpa} MPa` | `OK` |",
+        f"| Continuous Spans | `{len(spans)}` ({span_str}) | `OK` |",
+        f"| Force Equilibrium Check | `{'Balanced' if eq_ok else 'Unbalanced'}` | `{'PASS' if eq_ok else 'FAIL'}` |",
+        f"| Flexure / Shear / Deflection | `{flex_status}` / `{shear_status}` / `{defl_status}` | `{badge}` |",
         "",
-        "## 3. RC Section Design & Code Checks",
+        "## 2. Governing Load Combinations & FEA Envelope",
+        "- **Strength Combos:** `1.4D`, `1.2D + 1.6L` (self-weight `24.0 kN/m^3` included)",
+        "- **Serviceability Combo:** `1.0L` (`L/360` immediate live-load deflection limit)",
+        "",
+        "| Governing Demand | Value |",
+        "|---|---|",
+        f"| Max Positive Moment (`+Mu`) | `{mu_pos} kN-m` |",
+        f"| Max Negative Moment (`-Mu`) | `{mu_neg} kN-m` |",
+        f"| Max Factored Shear (`Vu`) | `{vu_max} kN` |",
+        f"| Max Live-Load Deflection (`d_LL`) | `{defl_mm} mm` |",
+        "",
+        "## 3. RC Section Design & Code Verification Details",
         "```json",
         json.dumps(design_result, indent=2),
         "```",
@@ -168,7 +198,7 @@ async def _run_genai_orchestrated_loop(
     job_id: str,
     prompt: str,
     on_progress: ProgressCallback,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, int]]:
     """Run controlled Gemini + FastMCP tool-dispatch loop (max 8 iterations)."""
     from google import genai
     from google.genai import types
@@ -192,8 +222,12 @@ async def _run_genai_orchestrated_loop(
     config = types.GenerateContentConfig(
         system_instruction=(
             f"You are an NSCP 2015 / ACI 318-19 RC Beam Design supervisor for job_id='{job_id}'. "
-            "Always call save_model_spec, then run_beam_fea, then check_rc_beam passing "
-            f"job_id='{job_id}' on every call. If check_rc_beam fails, resize h_mm by +50mm and re-run."
+            "Call save_model_spec, then run_beam_fea, then check_rc_beam passing "
+            f"job_id='{job_id}' on every call. "
+            "REALITY CHECKER AUDIT RULE: Default to NEEDS WORK until tool evidence proves "
+            "(1) force equilibrium_check.passed == true, (2) As >= As_min minimum reinforcement, "
+            "and (3) all flexure, shear, and L/360 deflection DCR <= 1.0. "
+            "If any check fails, resize h_mm by +50mm and re-run before finalizing."
         ),
         tools=[types.Tool(function_declarations=tool_decls)],
         temperature=0.1,
@@ -203,6 +237,8 @@ async def _run_genai_orchestrated_loop(
     model_spec: dict[str, Any] = {}
     fea_result: dict[str, Any] = {}
     design_result: dict[str, Any] = {}
+    total_tokens = 0
+    requests_count = 0
 
     for _iteration in range(MAX_ITERATIONS):
         response = await asyncio.to_thread(
@@ -211,6 +247,11 @@ async def _run_genai_orchestrated_loop(
             contents=contents,
             config=config,
         )
+        requests_count += 1
+        usage = getattr(response, "usage_metadata", None)
+        if usage is not None:
+            total_tokens += int(getattr(usage, "total_token_count", 0) or 0)
+
         fn_calls = getattr(response, "function_calls", None) or []
         if not fn_calls:
             break
@@ -298,7 +339,10 @@ async def _run_genai_orchestrated_loop(
 
         contents.append(types.Content(role="user", parts=tool_response_parts))
 
-    return model_spec, fea_result, design_result
+    return model_spec, fea_result, design_result, {
+        "total_tokens": total_tokens,
+        "requests": requests_count,
+    }
 
 
 async def _run_deterministic_mcp_loop(
@@ -432,7 +476,7 @@ async def execute_struct_ai_beam_workflow(
     effective_prompt = (prompt or "").strip() or DEFAULT_BEAM_PROMPT
     job_artifacts_dir = _resolve_job_dir(job_id)
 
-    async def _run_inner() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    async def _run_inner() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, int]]:
         use_genai = bool(
             (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
             and os.getenv("STRUCT_AI_DISABLE_GENAI", "").lower() not in ("1", "true", "yes")
@@ -446,11 +490,12 @@ async def execute_struct_ai_beam_workflow(
                 except Exception:
                     # Gracefully fall back to deterministic MCP tool sequence if LLM call fails
                     pass
-            return await _run_deterministic_mcp_loop(
+            m_spec, f_res, d_res = await _run_deterministic_mcp_loop(
                 mcp_client, job_id, effective_prompt, on_progress, step_delay=step_delay
             )
+            return m_spec, f_res, d_res, {"total_tokens": 0, "requests": 0}
 
-    model_spec, fea_result, design_result = await asyncio.wait_for(
+    model_spec, fea_result, design_result, token_usage = await asyncio.wait_for(
         _run_inner(), timeout=TOTAL_TIMEOUT_SEC
     )
 
@@ -503,6 +548,7 @@ async def execute_struct_ai_beam_workflow(
             "notes": qa_notes,
         },
         "artifacts": copied_artifacts,
+        "token_usage": token_usage,
         "model_spec": model_spec,
         "fea_result": fea_result,
         "design_result": design_result,

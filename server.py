@@ -342,6 +342,9 @@ async def run_pipeline(
                     )
                 await commit_and_broadcast(state)
 
+            tokens_before = int(state["quota"].get("tokens_used", 0))
+            requests_before = int(state["quota"].get("requests_used", 0))
+
             beam_res = await execute_struct_ai_beam_workflow(
                 job_id=project_id,
                 prompt=prompt or DEFAULT_BEAM_PROMPT,
@@ -351,6 +354,12 @@ async def run_pipeline(
                 simulate_qa_error=simulate_qa_error,
                 step_delay=PIPELINE_STEP_DELAY,
             )
+            token_usage = beam_res.get("token_usage") or {}
+            real_tokens = int(token_usage.get("total_tokens", 0) or 0)
+            real_requests = int(token_usage.get("requests", 0) or 0)
+            if real_tokens > 0:
+                state["quota"]["tokens_used"] = tokens_before + real_tokens
+                state["quota"]["requests_used"] = requests_before + max(1, real_requests)
             state["qa_summary"] = beam_res["qa_summary"]
             if not beam_res["passed"]:
                 state["stage"] = "qa_blocked"
