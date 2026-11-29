@@ -19,6 +19,12 @@ An interactive isometric pixel-art control room and hierarchical multi-agent orc
 
 ## Setup & Local Run
 
+### One-Click Studio Launcher (Windows)
+
+Double-click **`start_studio.bat`** (or run `.\start_studio.ps1` in PowerShell) to launch both `structural_ai_office_starter` (`:8000`) and `my-bots-room` (`:8010`), wait for both health checks, and open `http://127.0.0.1:8010` automatically. Press `Ctrl+C` or close the launcher window to stop both servers cleanly.
+
+### Manual Run
+
 1. Install Python dependencies and Playwright Chromium:
 
 ```bash

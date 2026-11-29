@@ -7,6 +7,7 @@ __pycache__/
 venv/
 env/
 .env
+logs/
 
 # Generated workspace artifacts (keep folder structure via .gitkeep)
 00_inbox/*

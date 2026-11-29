@@ -3,19 +3,19 @@
   "stage": "awaiting_approval",
   "manager_location": "lounge",
   "requires_human_approval": true,
-  "active_deliverable": "PRJ-001 Building OBO Package (4 files ready)",
+  "active_deliverable": "PRJ-001 RC Beam Package (5 files ready)",
   "bridge_connected": false,
   "structural_backend_url": "http://127.0.0.1:8000",
   "qa_summary": {
     "passed": true,
-    "code_standard": "NSCP 2015 / NBCP 302-5 (Structural AI Office FastMCP)",
-    "notes": "Building AI PASS (PRJ-001): gov DCR=0.96, pass rate=100.0%, clashes=0, exports=PRJ-001_OBO_Calculation_Report.pdf, PRJ-001_PNS49_BOM.csv, PRJ-001_Structural_Plans.dxf"
+    "code_standard": "NSCP 2015 / ACI 318-19 (struct-AI FastMCP)",
+    "notes": "NSCP 2015 RC Beam PASS (300x550 mm); 5 artifacts synced from artifacts/PRJ-001"
   },
   "quota": {
     "model": "gemini-2.5-pro",
-    "tokens_used": 4350,
+    "tokens_used": 8100,
     "tokens_limit": 250000,
-    "requests_used": 3,
+    "requests_used": 6,
     "requests_limit": 500
   },
   "agents": {
@@ -24,28 +24,28 @@
       "zone": "design_studio",
       "role": "Architectural CAD & Openings Extractor",
       "status": "done",
-      "task": "Loaded Bots Room Project PRJ-001 (3 levels, 20 members)"
+      "task": "Saved PRJ-001_model_spec.json"
     },
     "structural_designer": {
       "name": "Structural Designer",
       "zone": "design_studio",
       "role": "NSCP 2015 / ACI 318-19 RC Engineer",
       "status": "done",
-      "task": "Initial DSM complete: gov DCR=0.96, failures=0, clashes=0"
+      "task": "Section 300x550 mm checked"
     },
     "boq_estimator": {
       "name": "BOQ Estimator",
       "zone": "build_line",
       "role": "Quantity Surveyor & Cost Takeoff",
       "status": "done",
-      "task": "Exported 3 file(s): PRJ-001_OBO_Calculation_Report.pdf, PRJ-001_PNS49_BOM.csv, PRJ-001_Structural_Plans.dxf"
+      "task": "Generated FEA envelope & bmd_sfd.png"
     },
     "qa_inspector": {
       "name": "QA Inspector",
       "zone": "build_line",
       "role": "Automated BOQ & Deduction Auditor",
       "status": "done",
-      "task": "Building AI PASS (PRJ-001): gov DCR=0.96, pass rate=100.0%, clashes=0, exports=PRJ-001_OBO_Calculation_Report.pdf, PRJ-001_PNS49_BOM.csv, PRJ-001_Structural_Plans.dxf"
+      "task": "NSCP 2015 RC Beam PASS (300x550 mm); 5 artifacts synced from artifacts/PRJ-001"
     },
     "manager": {
       "name": "Studio Manager",
@@ -133,7 +133,61 @@
       "agent": "manager",
       "level": "warn",
       "message": "Building AI passed QA \u2014 Building AI PASS (PRJ-001): gov DCR=0.96, pass rate=100.0%, clashes=0, exports=PRJ-001_OBO_Calculation_Report.pdf, PRJ-001_PNS49_BOM.csv, PRJ-001_Structural_Plans.dxf. Awaiting sign-off in Lounge."
+    },
+    {
+      "timestamp": "2026-11-29T15:24:08Z",
+      "agent": "manager",
+      "level": "info",
+      "message": "Started struct_ai_beam workflow for PRJ-001"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:16Z",
+      "agent": "plan_scanner",
+      "level": "info",
+      "message": "Validating beam model spec (300x550 mm)"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:17Z",
+      "agent": "plan_scanner",
+      "level": "success",
+      "message": "Saved PRJ-001_model_spec.json"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:19Z",
+      "agent": "boq_estimator",
+      "level": "info",
+      "message": "Running PyNiteFEA linear solver & BMD/SFD plots"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:23Z",
+      "agent": "boq_estimator",
+      "level": "success",
+      "message": "Generated FEA envelope & bmd_sfd.png"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:24Z",
+      "agent": "structural_designer",
+      "level": "info",
+      "message": "Checking NSCP 2015 / ACI 318 flexure, shear & deflection"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:25Z",
+      "agent": "structural_designer",
+      "level": "success",
+      "message": "Section 300x550 mm checked"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:27Z",
+      "agent": "qa_inspector",
+      "level": "info",
+      "message": "Verifying equilibrium & NSCP 2015 RC checks for PRJ-001"
+    },
+    {
+      "timestamp": "2026-11-29T15:24:28Z",
+      "agent": "manager",
+      "level": "warn",
+      "message": "struct-AI RC beam design passed QA for PRJ-001. Awaiting sign-off in Lounge."
     }
   ],
-  "updated_at": "2026-11-29T15:19:42Z"
+  "updated_at": "2026-11-29T15:24:28Z"
 }
