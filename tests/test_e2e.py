@@ -489,6 +489,22 @@ def test_struct_ai_beam_workflow(server_data_dir: Path) -> None:
     deliv = httpx.get(f"{BASE_URL}/api/deliverables/BEAM-AI-01", timeout=5.0).json()
     assert deliv["qa_summary"]["passed"] is True
     assert len(deliv["artifacts"]) >= 5
+    assert deliv["diagram_url"] == "/api/files/build_line/BEAM-AI-01_bmd_sfd.png"
+    assert isinstance(deliv["calculation_sheet_md"], str)
+    assert len(deliv["calculation_sheet_md"]) > 50
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        try:
+            page.goto(BASE_URL, wait_until="domcontentloaded")
+            expect(page.locator("#ws-status")).to_have_text("LIVE WS", timeout=5000)
+            page.locator("#btn-inspect").click()
+            expect(page.locator("#review-modal")).to_have_class("modal-backdrop open", timeout=5000)
+            expect(page.locator("#review-diagram-preview img")).to_be_visible(timeout=5000)
+            expect(page.locator("#review-calc-sheet")).to_be_visible(timeout=5000)
+        finally:
+            browser.close()
 
     approve_resp = httpx.post(f"{BASE_URL}/api/approve", timeout=5.0)
     assert approve_resp.status_code == 200

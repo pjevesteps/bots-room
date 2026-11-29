@@ -726,17 +726,47 @@ async def get_deliverables(project_id: str) -> dict[str, Any]:
         "notes": state.get("agents", {}).get("qa_inspector", {}).get("task", ""),
     }
 
+    diagram_url: Optional[str] = None
+    for zone_key in ("build_line", "ready_to_ship"):
+        candidate = ZONE_MAP[zone_key] / f"{project_id}_bmd_sfd.png"
+        if candidate.is_file():
+            diagram_url = f"/api/files/{zone_key}/{candidate.name}"
+            break
+
+    calculation_sheet_md: Optional[str] = None
+    md_names = (
+        f"{project_id}_calculation_sheet.md",
+        f"{project_id}_structural_design_summary.md",
+    )
+    for md_name in md_names:
+        for zone_key in ("design_studio", "build_line", "ready_to_ship"):
+            candidate = ZONE_MAP[zone_key] / md_name
+            if candidate.is_file():
+                try:
+                    calculation_sheet_md = candidate.read_text(encoding="utf-8")[:16000]
+                except OSError:
+                    calculation_sheet_md = None
+                break
+        if calculation_sheet_md is not None:
+            break
+
     return {
         "project_id": project_id,
         "stage": state.get("stage", "idle"),
         "qa_summary": qa_summary,
         "bom_rows": _extract_bom_rows(project_id),
         "artifacts": artifacts,
+        "diagram_url": diagram_url,
+        "calculation_sheet_md": calculation_sheet_md,
     }
 
 
 @app.get("/api/files/{zone}/{filename}")
-async def download_deliverable_file(zone: str, filename: str) -> FileResponse:
+async def download_deliverable_file(
+    zone: str,
+    filename: str,
+    inline: bool = False,
+) -> FileResponse:
     if zone not in ZONE_MAP:
         raise HTTPException(status_code=400, detail=f"Invalid workspace zone: {zone}")
     if (
@@ -753,6 +783,8 @@ async def download_deliverable_file(zone: str, filename: str) -> FileResponse:
     if file_path.parent != target_dir or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Deliverable file not found")
 
+    if inline:
+        return FileResponse(path=file_path)
     return FileResponse(path=file_path, filename=filename)
 
 

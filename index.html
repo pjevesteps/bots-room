@@ -609,6 +609,69 @@
       background: #1e293b;
       border-color: #475569;
     }
+
+    /* Diagram & Calculation Sheet Previews in Review Modal */
+    .diagram-preview-box {
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin: 8px 0 14px;
+      text-align: center;
+    }
+    .diagram-preview-box img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 6px;
+      border: 1px solid #2e3b52;
+      cursor: zoom-in;
+      display: block;
+      margin: 0 auto 6px;
+    }
+    .diagram-caption {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .calc-sheet-viewer {
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin: 8px 0 14px;
+      max-height: 300px;
+      overflow-y: auto;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+    .calc-sheet-viewer h1,
+    .calc-sheet-viewer h2,
+    .calc-sheet-viewer h3 {
+      font-family: var(--mono);
+      color: var(--accent);
+      margin: 10px 0 6px;
+    }
+    .calc-sheet-viewer h1 { font-size: 14px; }
+    .calc-sheet-viewer h2 { font-size: 13px; }
+    .calc-sheet-viewer h3 { font-size: 12px; }
+    .calc-sheet-viewer pre {
+      background: #141b27;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #a5f3fc;
+    }
+    .calc-sheet-viewer blockquote {
+      margin: 6px 0;
+      padding: 6px 10px;
+      border-left: 3px solid var(--accent);
+      background: rgba(78, 205, 196, 0.08);
+      font-size: 11px;
+    }
   </style>
 </head>
 <body>
@@ -1324,6 +1387,99 @@
         reviewModal.classList.remove("open");
       }
 
+      function formatInlineMarkdown(escapedLine) {
+        return escapedLine
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/`([^`]+)`/g, "<code>$1</code>");
+      }
+
+      function renderMarkdownSafe(mdText) {
+        const lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
+        const out = [];
+        let inCode = false;
+        let codeLines = [];
+        let tableRows = [];
+        let listItems = [];
+
+        function flushTable() {
+          if (!tableRows.length) return;
+          const header = tableRows[0];
+          const bodyRows = tableRows.slice(1).filter((r) => !r.every((c) => /^[-:\s]+$/.test(c)));
+          let html = '<table class="bom-table"><thead><tr>';
+          header.forEach((h) => { html += `<th>${formatInlineMarkdown(escapeHtml(h))}</th>`; });
+          html += "</tr></thead><tbody>";
+          bodyRows.forEach((row) => {
+            html += "<tr>";
+            row.forEach((cell) => { html += `<td>${formatInlineMarkdown(escapeHtml(cell))}</td>`; });
+            html += "</tr>";
+          });
+          html += "</tbody></table>";
+          out.push(html);
+          tableRows = [];
+        }
+
+        function flushList() {
+          if (!listItems.length) return;
+          out.push("<ul>" + listItems.map((li) => `<li>${li}</li>`).join("") + "</ul>");
+          listItems = [];
+        }
+
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (trimmed.startsWith("```")) {
+            flushTable();
+            flushList();
+            if (!inCode) {
+              inCode = true;
+              codeLines = [];
+            } else {
+              out.push(`<pre>${escapeHtml(codeLines.join("\n"))}</pre>`);
+              inCode = false;
+            }
+            continue;
+          }
+          if (inCode) {
+            codeLines.push(rawLine);
+            continue;
+          }
+          if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+            flushList();
+            const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
+            tableRows.push(cells);
+            continue;
+          } else {
+            flushTable();
+          }
+
+          if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+            listItems.push(formatInlineMarkdown(escapeHtml(trimmed.slice(2))));
+            continue;
+          } else {
+            flushList();
+          }
+
+          if (!trimmed) continue;
+
+          if (trimmed.startsWith("### ")) {
+            out.push(`<h3>${formatInlineMarkdown(escapeHtml(trimmed.slice(4)))}</h3>`);
+          } else if (trimmed.startsWith("## ")) {
+            out.push(`<h2>${formatInlineMarkdown(escapeHtml(trimmed.slice(3)))}</h2>`);
+          } else if (trimmed.startsWith("# ")) {
+            out.push(`<h1>${formatInlineMarkdown(escapeHtml(trimmed.slice(2)))}</h1>`);
+          } else if (trimmed.startsWith("> ")) {
+            out.push(`<blockquote>${formatInlineMarkdown(escapeHtml(trimmed.slice(2)))}</blockquote>`);
+          } else {
+            out.push(`<p style="margin:4px 0;">${formatInlineMarkdown(escapeHtml(trimmed))}</p>`);
+          }
+        }
+        flushTable();
+        flushList();
+        if (inCode && codeLines.length) {
+          out.push(`<pre>${escapeHtml(codeLines.join("\n"))}</pre>`);
+        }
+        return out.join("");
+      }
+
       async function openReviewModal() {
         playTone(680, 0.06, "triangle");
         const projectId = appState.project_id;
@@ -1398,11 +1554,32 @@
               `).join("")}</div>`
             : `<p style="color:var(--muted);">No downloadable deliverables found yet.</p>`;
 
+          const diagramHtml = data.diagram_url
+            ? `
+              <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">Shear Force &amp; Bending Moment Diagram (BMD / SFD)</h4>
+              <div id="review-diagram-preview" class="diagram-preview-box">
+                <a href="${escapeHtml(data.diagram_url)}?inline=1" target="_blank" title="Click to open full-size diagram in new tab">
+                  <img src="${escapeHtml(data.diagram_url)}?inline=1" alt="BMD and SFD Diagram for ${escapeHtml(projectId)}" />
+                </a>
+                <div class="diagram-caption">Click diagram to open full-size image in a new tab</div>
+              </div>
+            `
+            : "";
+
+          const calcSheetHtml = data.calculation_sheet_md
+            ? `
+              <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">Engineering Calculation Sheet Preview</h4>
+              <div id="review-calc-sheet" class="calc-sheet-viewer">${renderMarkdownSafe(data.calculation_sheet_md)}</div>
+            `
+            : "";
+
           reviewModalBody.innerHTML = `
             <div class="qa-pill ${qa.passed ? "pass" : "fail"}">
               ${qa.passed ? "✓ QA PASSED" : "✕ QA ALERT"} · ${escapeHtml(qa.code_standard || "NSCP 2015 / ACI 318-19")}
             </div>
             <p style="margin-top:0;font-size:12px;color:var(--muted);">${escapeHtml(qa.notes || "")}</p>
+            ${diagramHtml}
+            ${calcSheetHtml}
             <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">PNS 49 BOM / BOQ Quantity &amp; Cost Summary</h4>
             ${bomHtml}
             <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">Deliverable Downloads (${artifacts.length})</h4>
