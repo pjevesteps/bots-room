@@ -816,4 +816,71 @@ def test_hybrid_redesign_workflow(tmp_path: Path) -> None:
         thread.join(timeout=5)
 
 
+def test_engineering_standards_persistence_and_worker_propagation(
+    server_data_dir: Path,
+) -> None:
+    std_resp = httpx.post(
+        f"{BASE_URL}/api/settings/standards",
+        json={
+            "fc_mpa": 35.0,
+            "fy_mpa": 275.0,
+            "seismic_zone": 2,
+            "ext_paint_rate": 510.0,
+            "int_paint_rate": 395.0,
+        },
+        timeout=5.0,
+    )
+    assert std_resp.status_code == 200
+    updated_std = std_resp.json()["engineering_standards"]
+    assert updated_std["fc_mpa"] == 35.0
+    assert updated_std["fy_mpa"] == 275.0
+    assert updated_std["seismic_zone"] == 2
+    assert updated_std["ext_paint_rate"] == 510.0
+    assert updated_std["int_paint_rate"] == 395.0
+
+    # 1. Verify office_bridge fallback BOQ and structural schedule use updated standards
+    run_resp = httpx.post(
+        f"{BASE_URL}/api/run",
+        json={"project_id": "STD-BOQ-01", "mode": "office_bridge"},
+        timeout=5.0,
+    )
+    assert run_resp.status_code == 200
+    poll_until_stage("awaiting_approval", timeout=15.0)
+
+    sched_file = server_data_dir / "01_design_studio" / "STD-BOQ-01_structural_schedule.json"
+    sched_data = json.loads(sched_file.read_text(encoding="utf-8"))
+    assert sched_data["materials"]["fc_prime_mpa"] == 35.0
+    assert sched_data["materials"]["fy_main_rebar_mpa"] == 275.0
+    assert "Zone 2" in sched_data["seismic_zone"]
+
+    boq_file = server_data_dir / "02_build_line" / "STD-BOQ-01_BOQ_Audit.csv"
+    with boq_file.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    ext_rows = [r for r in rows if "Exterior Wall" in r["Description"]]
+    int_rows = [r for r in rows if "Interior Partition" in r["Description"]]
+    assert float(ext_rows[0]["Unit_Rate_PHP"]) == 510.0
+    assert float(int_rows[0]["Unit_Rate_PHP"]) == 395.0
+
+    # 2. Soft reset preserves engineering_standards
+    soft_reset = httpx.post(f"{BASE_URL}/api/reset", json={"clear_files": False}, timeout=5.0)
+    assert soft_reset.status_code == 200
+    state_after_reset = httpx.get(f"{BASE_URL}/api/state", timeout=5.0).json()
+    assert state_after_reset["engineering_standards"]["fy_mpa"] == 275.0
+
+    # 3. Verify struct_ai_beam uses updated fc_mpa (35.0) and fy_mpa (275.0)
+    beam_resp = httpx.post(
+        f"{BASE_URL}/api/run",
+        json={"project_id": "STD-BEAM-01", "mode": "struct_ai_beam"},
+        timeout=5.0,
+    )
+    assert beam_resp.status_code == 200
+    poll_until_stage("awaiting_approval", timeout=25.0)
+
+    deliv = httpx.get(f"{BASE_URL}/api/deliverables/STD-BEAM-01", timeout=5.0).json()
+    calc_md = deliv["calculation_sheet_md"] or ""
+    assert "35.0 MPa" in calc_md
+    assert "275.0 MPa" in calc_md
+
+
+
 

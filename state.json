@@ -1,21 +1,21 @@
 {
-  "project_id": "PRJ-001",
-  "stage": "awaiting_approval",
-  "manager_location": "lounge",
-  "requires_human_approval": true,
-  "active_deliverable": "PRJ-001 RC Beam Package (5 files ready)",
-  "bridge_connected": false,
+  "project_id": "DEMO-001",
+  "stage": "qa_blocked",
+  "manager_location": "design_studio",
+  "requires_human_approval": false,
+  "active_deliverable": "DEMO-001_building_summary.json (loading...)",
+  "bridge_connected": true,
   "structural_backend_url": "http://127.0.0.1:8000",
   "qa_summary": {
     "passed": true,
-    "code_standard": "NSCP 2015 / ACI 318-19 (struct-AI FastMCP)",
-    "notes": "NSCP 2015 RC Beam PASS (300x550 mm); 5 artifacts synced from artifacts/PRJ-001"
+    "code_standard": "NSCP 2015 / ACI 318-19",
+    "notes": "Hybrid AI Redesign PASS (1 beam(s) resized to DCR <= 1.0) | NSCP 2015 / SMRF PASS (1 beams, 1 columns, 1 joints, 0 clashes) | QA PASS: Verified 4 wall items (Gross=210.80 sqm, Deductions=36.01 sqm, Net=174.79 sqm)"
   },
   "quota": {
     "model": "gemini-2.5-pro",
-    "tokens_used": 8100,
+    "tokens_used": 14300,
     "tokens_limit": 250000,
-    "requests_used": 6,
+    "requests_used": 10,
     "requests_limit": 500
   },
   "agents": {
@@ -23,36 +23,36 @@
       "name": "Plan Scanner",
       "zone": "design_studio",
       "role": "Architectural CAD & Openings Extractor",
-      "status": "done",
-      "task": "Saved PRJ-001_model_spec.json"
+      "status": "working",
+      "task": "Loading project DEMO-001 from Structural AI Office"
     },
     "structural_designer": {
       "name": "Structural Designer",
       "zone": "design_studio",
       "role": "NSCP 2015 / ACI 318-19 RC Engineer",
-      "status": "done",
-      "task": "Section 300x550 mm checked"
+      "status": "idle",
+      "task": "Standby for Structural AI Office MCP call"
     },
     "boq_estimator": {
       "name": "BOQ Estimator",
       "zone": "build_line",
       "role": "Quantity Surveyor & Cost Takeoff",
-      "status": "done",
-      "task": "Generated FEA envelope & bmd_sfd.png"
+      "status": "idle",
+      "task": "Standby for Structural AI Office MCP call"
     },
     "qa_inspector": {
       "name": "QA Inspector",
       "zone": "build_line",
       "role": "Automated BOQ & Deduction Auditor",
-      "status": "done",
-      "task": "NSCP 2015 RC Beam PASS (300x550 mm); 5 artifacts synced from artifacts/PRJ-001"
+      "status": "idle",
+      "task": "Standby for Structural AI Office MCP call"
     },
     "manager": {
       "name": "Studio Manager",
       "zone": "lounge",
       "role": "Hierarchical Pipeline Supervisor",
-      "status": "waiting",
-      "task": "Awaiting human approval to ship PRJ-001"
+      "status": "alert",
+      "task": "Pipeline error: Error calling tool 'get_project_summary': Structural AI Office API error (404) on GET /api/projects/DEMO-001: Not Found"
     }
   },
   "logs": [
@@ -187,7 +187,97 @@
       "agent": "manager",
       "level": "warn",
       "message": "struct-AI RC beam design passed QA for PRJ-001. Awaiting sign-off in Lounge."
+    },
+    {
+      "timestamp": "2026-11-29T16:13:44Z",
+      "agent": "manager",
+      "level": "info",
+      "message": "Started hybrid_redesign workflow for PRJ-001"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:44Z",
+      "agent": "plan_scanner",
+      "level": "info",
+      "message": "Scanning plan & syncing ProjectState for PRJ-001"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:45Z",
+      "agent": "plan_scanner",
+      "level": "success",
+      "message": "Generated PRJ-001_grids_and_openings.json"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:46Z",
+      "agent": "structural_designer",
+      "level": "info",
+      "message": "Running 3D DSM analysis & initial NSCP 2015 RC design check"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:48Z",
+      "agent": "structural_designer",
+      "level": "success",
+      "message": "Initial DSM complete (1 beam(s) flagged with DCR > 1.0)"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:49Z",
+      "agent": "qa_inspector",
+      "level": "info",
+      "message": "Inspecting initial AnalysisDesignState for DCR > 1.0 members"
+    },
+    {
+      "timestamp": "2026-11-29T16:13:50Z",
+      "agent": "structural_designer",
+      "level": "info",
+      "message": "Redesigning 1 failing beam(s) via struct-AI FastMCP"
+    },
+    {
+      "timestamp": "2026-11-29T16:14:07Z",
+      "agent": "structural_designer",
+      "level": "success",
+      "message": "struct-AI resized 1 beam(s) to DCR <= 1.0 & synced overrides"
+    },
+    {
+      "timestamp": "2026-11-29T16:14:08Z",
+      "agent": "boq_estimator",
+      "level": "info",
+      "message": "Regenerating CAD (.dxf/.pdf) & PNS 49 BOM with redesigned beam sections"
+    },
+    {
+      "timestamp": "2026-11-29T16:14:09Z",
+      "agent": "boq_estimator",
+      "level": "success",
+      "message": "Regenerated PRJ-001_BOQ_Audit.csv"
+    },
+    {
+      "timestamp": "2026-11-29T16:14:11Z",
+      "agent": "qa_inspector",
+      "level": "info",
+      "message": "Verifying final DCR <= 1.0 & BOM math for PRJ-001"
+    },
+    {
+      "timestamp": "2026-11-29T16:14:12Z",
+      "agent": "manager",
+      "level": "warn",
+      "message": "Hybrid Redesign passed QA (1 beam(s) resized). Awaiting sign-off in Lounge."
+    },
+    {
+      "timestamp": "2026-11-29T16:16:40Z",
+      "agent": "manager",
+      "level": "info",
+      "message": "Started structural_office Building AI workflow for DEMO-001"
+    },
+    {
+      "timestamp": "2026-11-29T16:16:40Z",
+      "agent": "plan_scanner",
+      "level": "info",
+      "message": "Loading project DEMO-001 from Structural AI Office"
+    },
+    {
+      "timestamp": "2026-11-29T16:16:44Z",
+      "agent": "manager",
+      "level": "error",
+      "message": "Unhandled pipeline error: Error calling tool 'get_project_summary': Structural AI Office API error (404) on GET /api/projects/DEMO-001: Not Found"
     }
   ],
-  "updated_at": "2026-11-29T15:24:28Z"
+  "updated_at": "2026-11-29T16:16:44Z"
 }

@@ -37,8 +37,14 @@ async def probe_backend(timeout: float = 1.5) -> bool:
     return False
 
 
-def _build_strict_project_state_payload(project_id: str) -> dict[str, Any]:
+def _build_strict_project_state_payload(
+    project_id: str,
+    standards: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build a ProjectState payload strictly matching structural_ai_office_starter schemas (extra='forbid')."""
+    std = standards or {}
+    fc_mpa = float(std.get("fc_mpa", 28.0))
+    fy_mpa = float(std.get("fy_mpa", 415.0))
     columns = [
         {"id": "C1", "grid": "A1", "floor_level": "GF", "x_m": 0.0, "y_m": 0.0, "width_mm": 400.0, "depth_mm": 400.0},
         {"id": "C2", "grid": "B1", "floor_level": "GF", "x_m": 6.0, "y_m": 0.0, "width_mm": 450.0, "depth_mm": 450.0},
@@ -63,8 +69,8 @@ def _build_strict_project_state_payload(project_id: str) -> dict[str, Any]:
             "location": "Metro Manila, Philippines",
             "design_code": "NSCP 2015 / ACI 318-19",
             "materials": {
-                "fc_mpa": 28.0,
-                "fy_mpa": 415.0,
+                "fc_mpa": fc_mpa,
+                "fy_mpa": fy_mpa,
                 "concrete_density_kn_m3": 23.54,
             },
         },
@@ -202,7 +208,16 @@ def _fallback_plan_scanner(project_id: str, inbox_dir: Path, design_dir: Path) -
     return out_path
 
 
-def _fallback_structural_designer(project_id: str, grids_path: Path, design_dir: Path) -> Path:
+def _fallback_structural_designer(
+    project_id: str,
+    grids_path: Path,
+    design_dir: Path,
+    standards: dict[str, Any] | None = None,
+) -> Path:
+    std = standards or {}
+    fc_mpa = float(std.get("fc_mpa", 28.0))
+    fy_mpa = float(std.get("fy_mpa", 415.0))
+    sz = int(std.get("seismic_zone", 4))
     grids_data = json.loads(grids_path.read_text(encoding="utf-8"))
     x_axes = grids_data["grid_axes"]["x_axes"]
     y_axes = grids_data["grid_axes"]["y_axes"]
@@ -215,10 +230,10 @@ def _fallback_structural_designer(project_id: str, grids_path: Path, design_dir:
         "project_id": project_id,
         "generated_at": _utc_now_iso(),
         "design_codes": ["NSCP 2015", "ACI 318-19"],
-        "seismic_zone": "Zone 4 (Special Moment Resisting Frame)",
+        "seismic_zone": f"Zone {sz} (Special Moment Resisting Frame)",
         "materials": {
-            "fc_prime_mpa": 28.0,
-            "fy_main_rebar_mpa": 415.0,
+            "fc_prime_mpa": fc_mpa,
+            "fy_main_rebar_mpa": fy_mpa,
             "fy_ties_stirrups_mpa": 275.0,
             "concrete_cover_mm": {"columns": 40, "beams": 40, "footings": 75},
         },
@@ -298,7 +313,11 @@ def _fallback_boq_estimator(
     grids_path: Path,
     build_dir: Path,
     simulate_qa_error: bool,
+    standards: dict[str, Any] | None = None,
 ) -> Path:
+    std = standards or {}
+    ext_rate = float(std.get("ext_paint_rate", 425.0))
+    int_rate = float(std.get("int_paint_rate", 360.0))
     grids_data = json.loads(grids_path.read_text(encoding="utf-8"))
     deductions_by_wall: dict[str, float] = {}
     for opening in grids_data["openings"]:
@@ -330,7 +349,7 @@ def _fallback_boq_estimator(
                 else round(float(deductions_by_wall.get(wall["wall_id"], 0.0)), 2)
             )
             net = round(gross - deduction, 2)
-            unit_rate = 425.00 if wall["category"] == "Exterior Wall" else 360.00
+            unit_rate = ext_rate if wall["category"] == "Exterior Wall" else int_rate
             total_cost = round(net * unit_rate, 2)
             writer.writerow(
                 {
@@ -451,6 +470,7 @@ async def run_plan_scanner(
     inbox_dir: Path,
     design_dir: Path,
     bridge_connected: bool,
+    standards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zone 1A: Plan Scanner — uses Module 02 (pdf_importer) when bridge is live, else local fallback."""
     grids_path = _fallback_plan_scanner(project_id, inbox_dir, design_dir)
@@ -464,7 +484,9 @@ async def run_plan_scanner(
 
     base_url = get_backend_url()
     artifacts = [grids_path.name]
-    project_state_data: dict[str, Any] = _build_strict_project_state_payload(project_id)
+    project_state_data: dict[str, Any] = _build_strict_project_state_payload(
+        project_id, standards=standards
+    )
 
     try:
         async with httpx.AsyncClient(base_url=base_url, timeout=20.0) as client:
@@ -529,9 +551,12 @@ async def run_structural_designer(
     design_dir: Path,
     grids_path: Path,
     bridge_connected: bool,
+    standards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zone 1B: Structural Designer — triggers Module 06 3D DSM + NSCP 2015 + auto-resolve when live."""
-    struct_path = _fallback_structural_designer(project_id, grids_path, design_dir)
+    struct_path = _fallback_structural_designer(
+        project_id, grids_path, design_dir, standards=standards
+    )
     if not bridge_connected:
         return {
             "mode": "fallback",
@@ -613,10 +638,13 @@ async def run_boq_estimator(
     grids_path: Path,
     simulate_qa_error: bool,
     bridge_connected: bool,
+    standards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zone 2A: BOQ Estimator — triggers Module 07 CAD & Module 08 PNS 49 BOM/NBCP reports when live."""
     if not bridge_connected:
-        boq_path = _fallback_boq_estimator(project_id, grids_path, build_dir, simulate_qa_error)
+        boq_path = _fallback_boq_estimator(
+            project_id, grids_path, build_dir, simulate_qa_error, standards=standards
+        )
         return {
             "mode": "fallback",
             "boq_path": boq_path,
@@ -672,7 +700,9 @@ async def run_boq_estimator(
             "note": f"Generated Module 07/08 deliverables: {', '.join(artifacts)}",
         }
     except Exception as exc:
-        fallback_path = _fallback_boq_estimator(project_id, grids_path, build_dir, simulate_qa_error)
+        fallback_path = _fallback_boq_estimator(
+            project_id, grids_path, build_dir, simulate_qa_error, standards=standards
+        )
         return {
             "mode": "fallback",
             "boq_path": fallback_path,
@@ -757,6 +787,7 @@ async def execute_hybrid_redesign_workflow(
     simulate_qa_error: bool = False,
     simulate_failing_beam: bool = True,
     step_delay: float = 0.05,
+    standards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Unified hybrid_redesign workflow chaining structural_ai_office_starter (:8000) and struct-AI:
@@ -784,7 +815,9 @@ async def execute_hybrid_redesign_workflow(
         }
     )
     await asyncio.sleep(step_delay)
-    scan_res = await run_plan_scanner(project_id, inbox_dir, design_dir, bridge_connected)
+    scan_res = await run_plan_scanner(
+        project_id, inbox_dir, design_dir, bridge_connected, standards=standards
+    )
     grids_path: Path = scan_res["grids_path"]
     all_artifacts.extend(scan_res["artifacts"])
     await on_progress(
@@ -810,7 +843,9 @@ async def execute_hybrid_redesign_workflow(
     )
     await asyncio.sleep(step_delay)
 
-    struct_path = _fallback_structural_designer(project_id, grids_path, design_dir)
+    struct_path = _fallback_structural_designer(
+        project_id, grids_path, design_dir, standards=standards
+    )
     all_artifacts.append(struct_path.name)
     analysis_path = design_dir / f"{project_id}_AnalysisDesignState.json"
     analysis_state: dict[str, Any] = {}
@@ -1015,6 +1050,7 @@ async def execute_hybrid_redesign_workflow(
         grids_path,
         simulate_qa_error,
         bridge_connected,
+        standards=standards,
     )
     boq_path: Path = boq_res["boq_path"]
     for art in boq_res["artifacts"]:

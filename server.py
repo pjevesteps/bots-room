@@ -56,7 +56,22 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_default_state(bridge_connected: bool = False) -> dict[str, Any]:
+DEFAULT_ENGINEERING_STANDARDS: dict[str, Any] = {
+    "fc_mpa": 28.0,
+    "fy_mpa": 415.0,
+    "seismic_zone": 4,
+    "ext_paint_rate": 425.0,
+    "int_paint_rate": 360.0,
+}
+
+
+def build_default_state(
+    bridge_connected: bool = False,
+    engineering_standards: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    standards = dict(DEFAULT_ENGINEERING_STANDARDS)
+    if isinstance(engineering_standards, dict):
+        standards.update(engineering_standards)
     return {
         "project_id": None,
         "stage": "idle",
@@ -70,6 +85,7 @@ def build_default_state(bridge_connected: bool = False) -> dict[str, Any]:
             "code_standard": "NSCP 2015 / ACI 318-19",
             "notes": "No audit executed yet",
         },
+        "engineering_standards": standards,
         "quota": {
             "model": "gemini-2.5-pro",
             "tokens_used": 0,
@@ -148,6 +164,11 @@ def load_state_from_disk() -> dict[str, Any]:
             "notes": "No audit executed yet",
         },
     )
+    existing_std = data.get("engineering_standards")
+    merged_std = dict(DEFAULT_ENGINEERING_STANDARDS)
+    if isinstance(existing_std, dict):
+        merged_std.update(existing_std)
+    data["engineering_standards"] = merged_std
     return data
 
 
@@ -353,6 +374,7 @@ async def run_pipeline(
                 simulate_qa_error=simulate_qa_error,
                 simulate_failing_beam=simulate_failing_beam,
                 step_delay=PIPELINE_STEP_DELAY,
+                standards=state.get("engineering_standards"),
             )
             state["bridge_connected"] = hybrid_res.get("bridge_connected", state["bridge_connected"])
             state["qa_summary"] = hybrid_res["qa_summary"]
@@ -444,6 +466,7 @@ async def run_pipeline(
                 on_progress=_on_struct_ai_progress,
                 simulate_qa_error=simulate_qa_error,
                 step_delay=PIPELINE_STEP_DELAY,
+                standards=state.get("engineering_standards"),
             )
             token_usage = beam_res.get("token_usage") or {}
             real_tokens = int(token_usage.get("total_tokens", 0) or 0)
@@ -606,7 +629,10 @@ async def run_pipeline(
         await commit_and_broadcast(state)
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
-        scan_res = await run_plan_scanner(project_id, INBOX_DIR, DESIGN_DIR, bridge_connected)
+        active_standards = state.get("engineering_standards")
+        scan_res = await run_plan_scanner(
+            project_id, INBOX_DIR, DESIGN_DIR, bridge_connected, standards=active_standards
+        )
         grids_path: Path = scan_res["grids_path"]
         state["quota"]["tokens_used"] += 1850
         state["quota"]["requests_used"] += 1
@@ -631,7 +657,7 @@ async def run_pipeline(
         await asyncio.sleep(PIPELINE_STEP_DELAY)
 
         design_res = await run_structural_designer(
-            project_id, DESIGN_DIR, grids_path, bridge_connected
+            project_id, DESIGN_DIR, grids_path, bridge_connected, standards=active_standards
         )
         state["quota"]["tokens_used"] += 2420
         state["quota"]["requests_used"] += 1
@@ -673,6 +699,7 @@ async def run_pipeline(
             grids_path,
             simulate_qa_error,
             bridge_connected,
+            standards=active_standards,
         )
         boq_path: Path = boq_res["boq_path"]
         state["quota"]["tokens_used"] += 1960
@@ -766,6 +793,15 @@ class RunRequest(BaseModel):
 
 class ResetRequest(BaseModel):
     clear_files: bool = False
+    reset_standards: bool = False
+
+
+class StandardsUpdateRequest(BaseModel):
+    fc_mpa: Optional[float] = Field(default=None, ge=17.0, le=80.0)
+    fy_mpa: Optional[float] = Field(default=None, ge=230.0, le=550.0)
+    seismic_zone: Optional[int] = Field(default=None, ge=1, le=4)
+    ext_paint_rate: Optional[float] = Field(default=None, gt=0.0, le=100000.0)
+    int_paint_rate: Optional[float] = Field(default=None, gt=0.0, le=100000.0)
 
 
 @asynccontextmanager
@@ -794,6 +830,35 @@ async def serve_dashboard() -> FileResponse:
 @app.get("/api/state")
 async def get_state() -> dict[str, Any]:
     return load_state_from_disk()
+
+
+@app.post("/api/settings/standards")
+async def update_engineering_standards(req: StandardsUpdateRequest) -> dict[str, Any]:
+    state = load_state_from_disk()
+    standards = dict(DEFAULT_ENGINEERING_STANDARDS)
+    if isinstance(state.get("engineering_standards"), dict):
+        standards.update(state["engineering_standards"])
+
+    updates = req.model_dump(exclude_none=True)
+    for k, v in updates.items():
+        standards[k] = round(float(v), 2) if isinstance(v, float) else int(v)
+
+    state["engineering_standards"] = standards
+    append_log(
+        state,
+        "manager",
+        (
+            f"Updated engineering standards: f'c={standards['fc_mpa']} MPa, "
+            f"fy={standards['fy_mpa']} MPa, Zone {standards['seismic_zone']}, "
+            f"Paint PHP {standards['ext_paint_rate']}/{standards['int_paint_rate']}"
+        ),
+        "info",
+    )
+    await commit_and_broadcast(state)
+    return {
+        "status": "updated",
+        "engineering_standards": standards,
+    }
 
 
 @app.get("/api/deliverables/{project_id}")
@@ -1001,7 +1066,12 @@ async def upload_plan(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.post("/api/reset")
 async def reset_workspace(req: Optional[ResetRequest] = None) -> dict[str, Any]:
     clear_files = req.clear_files if req is not None else False
+    reset_standards = (req.reset_standards or clear_files) if req is not None else False
     async with pipeline_lock:
+        preserved_standards = None
+        if not reset_standards:
+            current_state = load_state_from_disk()
+            preserved_standards = current_state.get("engineering_standards")
         if clear_files:
             for folder in WORKSPACE_DIRS:
                 if folder.exists():
@@ -1013,7 +1083,10 @@ async def reset_workspace(req: Optional[ResetRequest] = None) -> dict[str, Any]:
                         elif item.is_dir():
                             shutil.rmtree(item)
         connected = await probe_backend()
-        fresh_state = build_default_state(bridge_connected=connected)
+        fresh_state = build_default_state(
+            bridge_connected=connected,
+            engineering_standards=preserved_standards,
+        )
         append_log(fresh_state, "manager", "Workspace reset to idle standby", "info")
         await commit_and_broadcast(fresh_state)
     return {"status": "reset", "cleared_files": clear_files}

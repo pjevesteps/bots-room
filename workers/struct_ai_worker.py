@@ -19,20 +19,42 @@ DEFAULT_BEAM_PROMPT = (
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-def _parse_prompt_to_model_input(prompt: str) -> dict[str, Any]:
+def _parse_prompt_to_model_input(
+    prompt: str,
+    standards: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Extract beam spans, dimensions, and loads from a natural-language prompt with safe defaults."""
     text = prompt or DEFAULT_BEAM_PROMPT
+    std = standards or {}
+    default_fc = max(17.0, min(80.0, float(std.get("fc_mpa", 28.0))))
+    default_fy = max(230.0, min(550.0, float(std.get("fy_mpa", 415.0))))
+    is_default_prompt = text.strip() in (
+        DEFAULT_BEAM_PROMPT.strip(),
+        "Design a 2-span continuous RC beam (6.0 m + 6.0 m), b=300 mm, h=550 mm, f'c=28 MPa, SDL=18 kN/m, LL=12 kN/m per NSCP 2015.",
+    )
 
     b_match = re.search(r"\bb\s*=\s*(\d+(?:\.\d+)?)\s*mm", text, re.IGNORECASE)
     h_match = re.search(r"\bh\s*=\s*(\d+(?:\.\d+)?)\s*mm", text, re.IGNORECASE)
     fc_match = re.search(r"f'?c\s*=\s*(\d+(?:\.\d+)?)\s*mpa", text, re.IGNORECASE)
+    fy_match = re.search(r"\bfy\s*=\s*(\d+(?:\.\d+)?)\s*mpa", text, re.IGNORECASE)
     dl_match = re.search(r"(?:sdl|dl|dead)\s*=\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
     ll_match = re.search(r"(?:ll|live)\s*=\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
     span_matches = re.findall(r"(\d+(?:\.\d+)?)\s*m\b", text, re.IGNORECASE)
 
     b_mm = max(200.0, min(1200.0, float(b_match.group(1)))) if b_match else 300.0
     h_mm = max(250.0, min(2000.0, float(h_match.group(1)))) if h_match else 550.0
-    fc_mpa = max(17.0, min(80.0, float(fc_match.group(1)))) if fc_match else 28.0
+    if fc_match and not is_default_prompt and "fc_mpa" not in std:
+        fc_mpa = max(17.0, min(80.0, float(fc_match.group(1))))
+    elif fc_match and not is_default_prompt and float(fc_match.group(1)) != 28.0:
+        fc_mpa = max(17.0, min(80.0, float(fc_match.group(1))))
+    else:
+        fc_mpa = default_fc
+
+    if fy_match and not is_default_prompt and float(fy_match.group(1)) != 415.0:
+        fy_mpa = max(230.0, min(550.0, float(fy_match.group(1))))
+    else:
+        fy_mpa = default_fy
+
     dl = max(0.0, float(dl_match.group(1))) if dl_match else 18.0
     ll = max(0.0, float(ll_match.group(1))) if ll_match else 12.0
 
@@ -52,6 +74,7 @@ def _parse_prompt_to_model_input(prompt: str) -> dict[str, Any]:
         "b_mm": b_mm,
         "h_mm": h_mm,
         "fc_mpa": fc_mpa,
+        "fy_mpa": fy_mpa,
         "include_self_weight": True,
     }
 
@@ -78,7 +101,9 @@ def _extract_mcp_payload(tool_result: Any) -> dict[str, Any]:
 
 
 def _build_design_input_from_fea(
-    model_input: dict[str, Any], fea_result: dict[str, Any]
+    model_input: dict[str, Any],
+    fea_result: dict[str, Any],
+    fy_mpa: float | None = None,
 ) -> dict[str, Any]:
     env = fea_result.get("governing_envelope") or fea_result.get("envelope") or {}
     mu_pos = abs(float(env.get("max_positive_moment_knm", env.get("mu_pos_knm", 120.0))))
@@ -88,11 +113,12 @@ def _build_design_input_from_fea(
         float(env.get("max_ll_deflection_mm", env.get("max_service_ll_deflection_mm", 4.5)))
     )
     max_span = max(float(s["length_m"]) for s in model_input["spans"])
+    resolved_fy = float(fy_mpa if fy_mpa is not None else model_input.get("fy_mpa", 415.0))
     return {
         "b_mm": float(model_input["b_mm"]),
         "h_mm": float(model_input["h_mm"]),
         "fc_mpa": float(model_input.get("fc_mpa", 28.0)),
-        "fy_mpa": 415.0,
+        "fy_mpa": resolved_fy,
         "fyt_mpa": 275.0,
         "cover_mm": 40.0,
         "main_bar_dia_mm": 20,
@@ -112,17 +138,24 @@ def _write_calculation_sheet(
     model_input: dict[str, Any],
     fea_result: dict[str, Any],
     design_result: dict[str, Any],
+    standards: dict[str, Any] | None = None,
 ) -> None:
-    overall_raw = design_result.get("overall_status", design_result.get("status", "PASS"))
+    overall_raw = design_result.get(
+        "overall_passed",
+        design_result.get("overall_status", design_result.get("status", "PASS")),
+    )
     passed = bool(overall_raw in ("PASS", True))
     badge = "PASS" if passed else "FAIL"
     env = fea_result.get("governing_envelope") or fea_result.get("envelope") or {}
     eq_check = fea_result.get("equilibrium_check") or {}
     eq_ok = eq_check.get("passed", True) if isinstance(eq_check, dict) else True
 
-    b_mm = model_input.get("b_mm", 300)
-    h_mm = model_input.get("h_mm", 550)
-    fc_mpa = model_input.get("fc_mpa", 28.0)
+    std = standards or {}
+    sec_checked = design_result.get("section_checked") or {}
+    b_mm = sec_checked.get("b_mm", model_input.get("b_mm", 300))
+    h_mm = sec_checked.get("h_mm", model_input.get("h_mm", 550))
+    fc_mpa = sec_checked.get("fc_mpa", model_input.get("fc_mpa", std.get("fc_mpa", 28.0)))
+    fy_mpa = sec_checked.get("fy_mpa", model_input.get("fy_mpa", std.get("fy_mpa", 415.0)))
     spans = model_input.get("spans", [])
     span_str = " + ".join(f"{s.get('length_m', 0):.2f} m" for s in spans) or "N/A"
 
@@ -147,6 +180,7 @@ def _write_calculation_sheet(
         "|---|---|---|",
         f"| Section Dimensions (`b x h`) | `{b_mm} mm x {h_mm} mm` | `{badge}` |",
         f"| Concrete Strength (`f'c`) | `{fc_mpa} MPa` | `OK` |",
+        f"| Rebar Yield Strength (`fy`) | `{fy_mpa} MPa` | `OK` |",
         f"| Continuous Spans | `{len(spans)}` ({span_str}) | `OK` |",
         f"| Force Equilibrium Check | `{'Balanced' if eq_ok else 'Unbalanced'}` | `{'PASS' if eq_ok else 'FAIL'}` |",
         f"| Flexure / Shear / Deflection | `{flex_status}` / `{shear_status}` / `{defl_status}` | `{badge}` |",
@@ -198,6 +232,7 @@ async def _run_genai_orchestrated_loop(
     job_id: str,
     prompt: str,
     on_progress: ProgressCallback,
+    standards: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, int]]:
     """Run controlled Gemini + FastMCP tool-dispatch loop (max 8 iterations)."""
     from google import genai
@@ -206,6 +241,9 @@ async def _run_genai_orchestrated_loop(
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     client = genai.Client(api_key=api_key)
     model_name = os.getenv("STRUCT_AI_GEMINI_MODEL", "gemini-2.5-flash")
+    std = standards or {}
+    std_fc = float(std.get("fc_mpa", 28.0))
+    std_fy = float(std.get("fy_mpa", 415.0))
 
     mcp_tools = await mcp_client.list_tools()
     tool_decls = []
@@ -222,6 +260,7 @@ async def _run_genai_orchestrated_loop(
     config = types.GenerateContentConfig(
         system_instruction=(
             f"You are an NSCP 2015 / ACI 318-19 RC Beam Design supervisor for job_id='{job_id}'. "
+            f"Active Engineering Standards: f'c = {std_fc} MPa, fy = {std_fy} MPa. "
             "Call save_model_spec, then run_beam_fea, then check_rc_beam passing "
             f"job_id='{job_id}' on every call. "
             "REALITY CHECKER AUDIT RULE: Default to NEEDS WORK until tool evidence proves "
@@ -351,9 +390,12 @@ async def _run_deterministic_mcp_loop(
     prompt: str,
     on_progress: ProgressCallback,
     step_delay: float = 0.05,
+    standards: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Deterministic FastMCP tool-dispatch loop (used when GEMINI_API_KEY is unset or in offline/test runs)."""
-    model_input = _parse_prompt_to_model_input(prompt)
+    parsed_input = _parse_prompt_to_model_input(prompt, standards=standards)
+    target_fy = float(parsed_input.pop("fy_mpa", (standards or {}).get("fy_mpa", 415.0)))
+    model_input = parsed_input
     fea_result: dict[str, Any] = {}
     design_result: dict[str, Any] = {}
 
@@ -425,7 +467,7 @@ async def _run_deterministic_mcp_loop(
             }
         )
         await asyncio.sleep(step_delay)
-        design_input = _build_design_input_from_fea(model_input, fea_result)
+        design_input = _build_design_input_from_fea(model_input, fea_result, fy_mpa=target_fy)
         design_result = _extract_mcp_payload(
             await mcp_client.call_tool(
                 "check_rc_beam", {"design_input": design_input, "job_id": job_id}
@@ -441,13 +483,18 @@ async def _run_deterministic_mcp_loop(
         )
         await asyncio.sleep(step_delay)
 
-        status_val = design_result.get("overall_status", design_result.get("status", "PASS"))
+        status_val = design_result.get(
+            "overall_passed",
+            design_result.get("overall_status", design_result.get("status", "PASS")),
+        )
         if status_val in ("PASS", True):
+            model_spec["fy_mpa"] = target_fy
             return model_spec, fea_result, design_result
 
         # Resize depth by +50 mm and retry
         model_input["h_mm"] = min(2000.0, float(model_input["h_mm"]) + 50.0)
 
+    model_input["fy_mpa"] = target_fy
     return model_input, fea_result, design_result
 
 
@@ -467,6 +514,7 @@ async def execute_struct_ai_beam_workflow(
     on_progress: ProgressCallback,
     simulate_qa_error: bool = False,
     step_delay: float = 0.05,
+    standards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the struct-AI FastMCP RC Beam Design workflow with timeout, QA gate, and artifact sync."""
     Client, STRUCT_AI_ARTIFACTS_DIR, _resolve_job_dir, struct_ai_mcp = (
@@ -485,13 +533,22 @@ async def execute_struct_ai_beam_workflow(
             if use_genai:
                 try:
                     return await _run_genai_orchestrated_loop(
-                        mcp_client, job_id, effective_prompt, on_progress
+                        mcp_client,
+                        job_id,
+                        effective_prompt,
+                        on_progress,
+                        standards=standards,
                     )
                 except Exception:
                     # Gracefully fall back to deterministic MCP tool sequence if LLM call fails
                     pass
             m_spec, f_res, d_res = await _run_deterministic_mcp_loop(
-                mcp_client, job_id, effective_prompt, on_progress, step_delay=step_delay
+                mcp_client,
+                job_id,
+                effective_prompt,
+                on_progress,
+                step_delay=step_delay,
+                standards=standards,
             )
             return m_spec, f_res, d_res, {"total_tokens": 0, "requests": 0}
 
@@ -499,12 +556,17 @@ async def execute_struct_ai_beam_workflow(
         _run_inner(), timeout=TOTAL_TIMEOUT_SEC
     )
 
-    # Ensure calculation_sheet.md exists inside struct-AI job folder before copying
+    # Always write calculation_sheet.md with active Technical Writer formatting & standards
     calc_sheet_src = job_artifacts_dir / "calculation_sheet.md"
-    if not calc_sheet_src.exists():
-        _write_calculation_sheet(
-            calc_sheet_src, job_id, effective_prompt, model_spec, fea_result, design_result
-        )
+    _write_calculation_sheet(
+        calc_sheet_src,
+        job_id,
+        effective_prompt,
+        model_spec,
+        fea_result,
+        design_result,
+        standards=standards,
+    )
 
     copied_artifacts = _copy_job_artifacts(job_id, job_artifacts_dir, design_dir, build_dir)
 

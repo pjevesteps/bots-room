@@ -809,6 +809,13 @@
             requests_used: 0,
             requests_limit: 500
           },
+          engineering_standards: {
+            fc_mpa: 28.0,
+            fy_mpa: 415.0,
+            seismic_zone: 4,
+            ext_paint_rate: 425.0,
+            int_paint_rate: 360.0
+          },
           agents: {
             plan_scanner: {
               name: "Plan Scanner",
@@ -1261,19 +1268,50 @@
             }
           ];
 
+          const std = Object.assign(
+            { fc_mpa: 28.0, fy_mpa: 415.0, seismic_zone: 4, ext_paint_rate: 425.0, int_paint_rate: 360.0 },
+            appState.engineering_standards || {}
+          );
+
           modalBody.innerHTML = `
             <div class="drawer-tabs">
               <button id="tab-codes" class="drawer-tab active" type="button">📐 Codes &amp; Rates</button>
               <button id="tab-personas" class="drawer-tab" type="button">🤖 Agent Personas &amp; Prompts</button>
             </div>
             <div id="bookshelf-panel-codes">
-              <p>Active engineering standards &amp; audit rules used by Zone 1 and Zone 2 agents:</p>
-              <ul>
-                <li><strong>NSCP 2015</strong> — National Structural Code of the Philippines (Seismic Zone 4, SMRF detailing).</li>
-                <li><strong>ACI 318-19</strong> — Building Code Requirements for Structural Concrete (<code>f'c = 28 MPa</code>, <code>fy = 415 MPa</code>).</li>
-                <li><strong>DPWH Standard Unit Rates</strong> — Exterior Paint Finish: <code>PHP 425.00/sqm</code>; Interior Partition Paint: <code>PHP 360.00/sqm</code>.</li>
-                <li><strong>QA Audit Rule</strong> — Every wall paint line item must satisfy <code>Deductions_sqm &gt; 0</code> and <code>Gross - Deductions == Net</code>.</li>
-              </ul>
+              <p style="margin-top:0;font-size:12px;color:var(--muted);">Live engineering standards &amp; DPWH unit rates persisted to <code>state.json</code> and forwarded to <code>struct-AI</code> &amp; <code>structural_bridge</code>:</p>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+                <div>
+                  <label for="std-fc-mpa" style="display:block;font-family:var(--mono);font-size:11px;color:var(--accent);margin-bottom:4px;">Concrete Strength f'c (MPa)</label>
+                  <input id="std-fc-mpa" type="number" step="1" min="17" max="80" value="${Number(std.fc_mpa)}" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:var(--mono);font-size:12px;" />
+                </div>
+                <div>
+                  <label for="std-fy-mpa" style="display:block;font-family:var(--mono);font-size:11px;color:var(--accent);margin-bottom:4px;">Rebar Yield fy (MPa)</label>
+                  <input id="std-fy-mpa" type="number" step="5" min="230" max="550" value="${Number(std.fy_mpa)}" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:var(--mono);font-size:12px;" />
+                </div>
+                <div>
+                  <label for="std-seismic-zone" style="display:block;font-family:var(--mono);font-size:11px;color:var(--accent);margin-bottom:4px;">NSCP 2015 Seismic Zone</label>
+                  <input id="std-seismic-zone" type="number" step="1" min="1" max="4" value="${Number(std.seismic_zone)}" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:var(--mono);font-size:12px;" />
+                </div>
+                <div>
+                  <label for="std-ext-rate" style="display:block;font-family:var(--mono);font-size:11px;color:var(--accent);margin-bottom:4px;">DPWH Exterior Paint (PHP/sqm)</label>
+                  <input id="std-ext-rate" type="number" step="5" min="1" value="${Number(std.ext_paint_rate)}" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:var(--mono);font-size:12px;" />
+                </div>
+                <div>
+                  <label for="std-int-rate" style="display:block;font-family:var(--mono);font-size:11px;color:var(--accent);margin-bottom:4px;">DPWH Interior Paint (PHP/sqm)</label>
+                  <input id="std-int-rate" type="number" step="5" min="1" value="${Number(std.int_paint_rate)}" style="width:100%;background:#0d1118;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:var(--mono);font-size:12px;" />
+                </div>
+              </div>
+              <div style="font-size:11px;color:var(--muted);margin-bottom:10px;">
+                <strong>QA Audit Rule:</strong> Every wall paint line item must satisfy <code>Deductions_sqm &gt; 0</code> and <code>Gross - Deductions == Net</code>.
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid var(--border);padding-top:10px;">
+                <a id="btn-reset-standards" href="#" style="font-family:var(--mono);font-size:11px;color:var(--muted);text-decoration:underline;">↺ Reset Defaults</a>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span id="standards-save-msg" style="font-family:var(--mono);font-size:11px;color:var(--ok);"></span>
+                  <button id="btn-save-standards" type="button" style="background:#065f46;border-color:#10b981;color:#d1fae5;">💾 Save Standards</button>
+                </div>
+              </div>
             </div>
             <div id="bookshelf-panel-personas" style="display:none;max-height:56vh;overflow-y:auto;">
               ${personaPrompts.map((p) => `
@@ -1323,6 +1361,75 @@
                 }
               });
             });
+
+            const btnSaveStd = document.getElementById("btn-save-standards");
+            const btnResetStd = document.getElementById("btn-reset-standards");
+            const saveMsgEl = document.getElementById("standards-save-msg");
+            const inFc = document.getElementById("std-fc-mpa");
+            const inFy = document.getElementById("std-fy-mpa");
+            const inSz = document.getElementById("std-seismic-zone");
+            const inExt = document.getElementById("std-ext-rate");
+            const inInt = document.getElementById("std-int-rate");
+
+            async function submitStandards(payload) {
+              if (!wsConnected) {
+                appState.engineering_standards = Object.assign({}, appState.engineering_standards || {}, payload);
+                applyState(appState);
+                if (saveMsgEl) saveMsgEl.textContent = "✓ Saved (Offline)";
+                return;
+              }
+              try {
+                const res = await fetch("/api/settings/standards", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload)
+                });
+                if (res.ok) {
+                  const body = await res.json();
+                  if (body.engineering_standards) {
+                    appState.engineering_standards = body.engineering_standards;
+                  }
+                  if (saveMsgEl) {
+                    saveMsgEl.textContent = "✓ Saved to state.json";
+                    setTimeout(() => { saveMsgEl.textContent = ""; }, 2200);
+                  }
+                } else if (saveMsgEl) {
+                  saveMsgEl.textContent = "⚠ Invalid value";
+                }
+              } catch (_e) {
+                if (saveMsgEl) saveMsgEl.textContent = "⚠ Save error";
+              }
+            }
+
+            if (btnSaveStd) {
+              btnSaveStd.onclick = () => {
+                playTone(640, 0.06, "triangle");
+                submitStandards({
+                  fc_mpa: Number(inFc ? inFc.value : 28.0),
+                  fy_mpa: Number(inFy ? inFy.value : 415.0),
+                  seismic_zone: Number(inSz ? inSz.value : 4),
+                  ext_paint_rate: Number(inExt ? inExt.value : 425.0),
+                  int_paint_rate: Number(inInt ? inInt.value : 360.0)
+                });
+              };
+            }
+            if (btnResetStd) {
+              btnResetStd.onclick = (ev) => {
+                ev.preventDefault();
+                if (inFc) inFc.value = "28";
+                if (inFy) inFy.value = "415";
+                if (inSz) inSz.value = "4";
+                if (inExt) inExt.value = "425";
+                if (inInt) inInt.value = "360";
+                submitStandards({
+                  fc_mpa: 28.0,
+                  fy_mpa: 415.0,
+                  seismic_zone: 4,
+                  ext_paint_rate: 425.0,
+                  int_paint_rate: 360.0
+                });
+              };
+            }
           }, 0);
         } else if (propKey === "arcade") {
           modalTitle.textContent = "🕹 Retro Arcade — Dry-Run, Beam AI & Building AI Simulator";
