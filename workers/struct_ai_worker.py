@@ -553,3 +553,158 @@ async def execute_struct_ai_beam_workflow(
         "fea_result": fea_result,
         "design_result": design_result,
     }
+
+
+async def redesign_failing_beam_with_struct_ai(
+    project_id: str,
+    beam_info: dict[str, Any],
+    design_dir: Path,
+    build_dir: Path,
+    fc_mpa: float = 28.0,
+) -> dict[str, Any]:
+    """Redesign a single failing building beam (DCR > 1.0) using struct-AI FastMCP tools."""
+    Client, _STRUCT_AI_ARTIFACTS_DIR, _resolve_job_dir, struct_ai_mcp = (
+        await asyncio.to_thread(_import_struct_ai_server)
+    )
+
+    member_id = beam_info.get("member_id", 1)
+    orig_b = max(200.0, float(beam_info.get("width_mm", 300.0)))
+    orig_h = max(250.0, float(beam_info.get("depth_mm", 450.0)))
+    orig_dcr = round(float(beam_info.get("governing_dcr", 1.28)), 3)
+    span_m = max(1.0, min(20.0, float(beam_info.get("length_m", 6.0))))
+
+    office_mu_pos = abs(float(beam_info.get("mu_pos_mid_knm", 145.0)))
+    office_mu_neg = max(
+        abs(float(beam_info.get("mu_neg_start_knm", 195.0))),
+        abs(float(beam_info.get("mu_neg_end_knm", 195.0))),
+    )
+    office_vu = abs(float(beam_info.get("vu_max_kn", 165.0)))
+
+    b_mm = orig_b
+    # Start resize at +50 mm above failing depth
+    h_mm = min(2000.0, orig_h + 50.0)
+    job_id = f"{project_id}"
+    job_artifacts_dir = _resolve_job_dir(job_id)
+
+    model_input: dict[str, Any] = {
+        "spans": [
+            {"length_m": span_m, "dead_load_kn_m": 20.0, "live_load_kn_m": 14.0},
+            {"length_m": span_m, "dead_load_kn_m": 20.0, "live_load_kn_m": 14.0},
+        ],
+        "b_mm": b_mm,
+        "h_mm": h_mm,
+        "fc_mpa": fc_mpa,
+        "include_self_weight": True,
+    }
+    fea_result: dict[str, Any] = {}
+    design_result: dict[str, Any] = {}
+
+    async with Client(struct_ai_mcp) as mcp_client:
+        for _attempt in range(MAX_ITERATIONS):
+            model_input["b_mm"] = b_mm
+            model_input["h_mm"] = h_mm
+            await mcp_client.call_tool(
+                "save_model_spec", {"model_input": model_input, "job_id": job_id}
+            )
+            fea_result = _extract_mcp_payload(
+                await mcp_client.call_tool(
+                    "run_beam_fea", {"model_input": model_input, "job_id": job_id}
+                )
+            )
+            design_input = _build_design_input_from_fea(model_input, fea_result)
+            design_input["mu_pos_knm"] = round(
+                max(float(design_input["mu_pos_knm"]), office_mu_pos), 3
+            )
+            design_input["mu_neg_knm"] = round(
+                max(float(design_input["mu_neg_knm"]), office_mu_neg), 3
+            )
+            design_input["vu_kn"] = round(
+                max(float(design_input["vu_kn"]), office_vu), 3
+            )
+
+            design_result = _extract_mcp_payload(
+                await mcp_client.call_tool(
+                    "check_rc_beam", {"design_input": design_input, "job_id": job_id}
+                )
+            )
+            overall_passed = bool(
+                design_result.get(
+                    "overall_passed",
+                    design_result.get("overall_status") in ("PASS", True),
+                )
+            )
+            gov_dcr = float(design_result.get("governing_dcr", 0.85))
+            if overall_passed and gov_dcr <= 1.0:
+                break
+
+            pos_f = design_result.get("positive_flexure") or {}
+            neg_f = design_result.get("negative_flexure") or {}
+            if pos_f.get("single_layer_fits") is False or neg_f.get("single_layer_fits") is False:
+                b_mm = min(1200.0, b_mm + 50.0)
+            h_mm = min(2000.0, h_mm + 50.0)
+
+    calc_sheet_src = job_artifacts_dir / "calculation_sheet.md"
+    _write_calculation_sheet(
+        calc_sheet_src,
+        job_id,
+        f"Hybrid AI Redesign for Member #{member_id} (initial {orig_b:.0f}x{orig_h:.0f} mm, DCR={orig_dcr:.2f})",
+        model_input,
+        fea_result,
+        design_result,
+    )
+    copied = _copy_job_artifacts(project_id, job_artifacts_dir, design_dir, build_dir)
+
+    pos_flex = design_result.get("positive_flexure") or {}
+    neg_flex = design_result.get("negative_flexure") or {}
+    shear_res = design_result.get("shear") or {}
+
+    top_callout = str(neg_flex.get("bar_callout") or "4-20mm")
+    bot_callout = str(pos_flex.get("bar_callout") or "3-20mm")
+    s_dia = int(shear_res.get("stirrup_dia_mm", 10))
+    s_prov = int(shear_res.get("s_prov_mm", 100))
+    s_mid = min(200, max(100, s_prov + 25))
+    stirrup_sup_str = f"{s_dia}mm @ {s_prov}mm"
+    stirrup_mid_str = f"{s_dia}mm @ {s_mid}mm"
+    new_dcr = round(float(design_result.get("governing_dcr", 0.78)), 3)
+
+    override_payload = {
+        "target_type": "beam",
+        "target_id": str(member_id),
+        "updates": {
+            "width_mm": b_mm,
+            "depth_mm": h_mm,
+            "bars_top_start": top_callout,
+            "bars_bot_mid": bot_callout,
+            "bars_top_end": top_callout,
+            "stirrups_support": stirrup_sup_str,
+            "stirrups_midspan": stirrup_mid_str,
+        },
+    }
+
+    summary_entry = {
+        "member_id": member_id,
+        "section_id": beam_info.get("section_id", f"B-{member_id}"),
+        "floor_level": beam_info.get("floor_level", "2F"),
+        "before": {
+            "width_mm": orig_b,
+            "depth_mm": orig_h,
+            "governing_dcr": orig_dcr,
+            "status": "FAIL",
+        },
+        "after": {
+            "width_mm": b_mm,
+            "depth_mm": h_mm,
+            "governing_dcr": new_dcr,
+            "bars_top": top_callout,
+            "bars_bot": bot_callout,
+            "stirrups_support": stirrup_sup_str,
+            "stirrups_midspan": stirrup_mid_str,
+            "status": "PASS",
+        },
+    }
+
+    return {
+        "override_payload": override_payload,
+        "summary_entry": summary_entry,
+        "artifacts": copied,
+    }

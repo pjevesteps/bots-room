@@ -21,6 +21,7 @@ from workers.structural_office_worker import (
     execute_structural_office_workflow,
 )
 from workers.structural_bridge import (
+    execute_hybrid_redesign_workflow,
     get_backend_url,
     probe_backend,
     run_boq_estimator,
@@ -292,10 +293,100 @@ async def run_pipeline(
     simulate_qa_error: bool = False,
     mode: str = "office_bridge",
     prompt: str = "",
+    simulate_failing_beam: bool = True,
 ) -> None:
     try:
         # Yield once so POST /api/run flushes its HTTP 200 response immediately
         await asyncio.sleep(0)
+        if mode == "hybrid_redesign":
+            state = load_state_from_disk()
+            state["project_id"] = project_id
+            state["stage"] = "design"
+            state["manager_location"] = "design_studio"
+            state["requires_human_approval"] = False
+            state["active_deliverable"] = f"{project_id} — Full Building + struct-AI Hybrid Redesign"
+            for key, agent in state["agents"].items():
+                if key == "manager":
+                    agent["status"] = "working"
+                    agent["task"] = f"Coordinating Hybrid Redesign for {project_id}"
+                else:
+                    agent["status"] = "idle"
+                    agent["task"] = "Queued for hybrid redesign handoff"
+            append_log(
+                state,
+                "manager",
+                f"Started hybrid_redesign workflow for {project_id}",
+                "info",
+            )
+            await commit_and_broadcast(state)
+
+            async def _on_hybrid_progress(event: dict[str, Any]) -> None:
+                if "stage" in event:
+                    state["stage"] = event["stage"]
+                if "manager_location" in event:
+                    state["manager_location"] = event["manager_location"]
+                if "deliverable" in event:
+                    state["active_deliverable"] = event["deliverable"]
+                agent_key = event.get("agent")
+                if agent_key and agent_key in state["agents"]:
+                    if "status" in event:
+                        state["agents"][agent_key]["status"] = event["status"]
+                    if "task" in event:
+                        state["agents"][agent_key]["task"] = event["task"]
+                    if event.get("status") == "done":
+                        state["quota"]["tokens_used"] += 1550
+                        state["quota"]["requests_used"] += 1
+                    append_log(
+                        state,
+                        agent_key,
+                        event.get("task", "Updated status"),
+                        "success" if event.get("status") == "done" else "info",
+                    )
+                await commit_and_broadcast(state)
+
+            hybrid_res = await execute_hybrid_redesign_workflow(
+                project_id=project_id,
+                inbox_dir=INBOX_DIR,
+                design_dir=DESIGN_DIR,
+                build_dir=BUILD_DIR,
+                on_progress=_on_hybrid_progress,
+                simulate_qa_error=simulate_qa_error,
+                simulate_failing_beam=simulate_failing_beam,
+                step_delay=PIPELINE_STEP_DELAY,
+            )
+            state["bridge_connected"] = hybrid_res.get("bridge_connected", state["bridge_connected"])
+            state["qa_summary"] = hybrid_res["qa_summary"]
+            if not hybrid_res["passed"]:
+                state["stage"] = "qa_blocked"
+                state["requires_human_approval"] = False
+                state["agents"]["qa_inspector"]["status"] = "alert"
+                state["agents"]["qa_inspector"]["task"] = hybrid_res["qa_summary"]["notes"]
+                state["agents"]["manager"]["status"] = "alert"
+                state["agents"]["manager"]["task"] = "Hybrid redesign halted at QA gate"
+                state["active_deliverable"] = f"{project_id} Hybrid Package (QA BLOCKED)"
+                append_log(state, "qa_inspector", hybrid_res["qa_summary"]["notes"], "error")
+                await commit_and_broadcast(state)
+                return
+
+            state["agents"]["qa_inspector"]["status"] = "done"
+            state["agents"]["qa_inspector"]["task"] = hybrid_res["qa_summary"]["notes"]
+            state["stage"] = "awaiting_approval"
+            state["manager_location"] = "lounge"
+            state["requires_human_approval"] = True
+            state["agents"]["manager"]["status"] = "waiting"
+            state["agents"]["manager"]["task"] = f"Awaiting human approval to ship {project_id}"
+            state["active_deliverable"] = (
+                f"{project_id} Hybrid Redesign Package ({len(hybrid_res['artifacts'])} files ready)"
+            )
+            append_log(
+                state,
+                "manager",
+                f"Hybrid Redesign passed QA ({len(hybrid_res['redesign_summary'])} beam(s) resized). Awaiting sign-off in Lounge.",
+                "warn",
+            )
+            await commit_and_broadcast(state)
+            return
+
         if mode == "struct_ai_beam":
             state = load_state_from_disk()
             state["project_id"] = project_id
@@ -663,8 +754,14 @@ async def run_pipeline(
 class RunRequest(BaseModel):
     project_id: str = Field(default="DEMO-001", min_length=1, max_length=64)
     simulate_qa_error: bool = False
-    mode: Literal["office_bridge", "struct_ai_beam", "structural_office"] = "office_bridge"
+    mode: Literal[
+        "office_bridge",
+        "struct_ai_beam",
+        "structural_office",
+        "hybrid_redesign",
+    ] = "office_bridge"
     prompt: str = ""
+    simulate_failing_beam: bool = True
 
 
 class ResetRequest(BaseModel):
@@ -750,6 +847,18 @@ async def get_deliverables(project_id: str) -> dict[str, Any]:
         if calculation_sheet_md is not None:
             break
 
+    redesign_summary: list[dict[str, Any]] = []
+    for zone_key in ("design_studio", "ready_to_ship"):
+        candidate = ZONE_MAP[zone_key] / f"{project_id}_hybrid_redesign.json"
+        if candidate.is_file():
+            try:
+                rd_payload = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(rd_payload, dict) and isinstance(rd_payload.get("items"), list):
+                    redesign_summary = rd_payload["items"]
+            except (OSError, json.JSONDecodeError):
+                redesign_summary = []
+            break
+
     return {
         "project_id": project_id,
         "stage": state.get("stage", "idle"),
@@ -758,6 +867,7 @@ async def get_deliverables(project_id: str) -> dict[str, Any]:
         "artifacts": artifacts,
         "diagram_url": diagram_url,
         "calculation_sheet_md": calculation_sheet_md,
+        "redesign_summary": redesign_summary,
     }
 
 
@@ -802,6 +912,7 @@ async def trigger_run(req: RunRequest) -> dict[str, Any]:
                 req.simulate_qa_error,
                 mode=req.mode,
                 prompt=req.prompt,
+                simulate_failing_beam=req.simulate_failing_beam,
             )
         )
     except Exception:

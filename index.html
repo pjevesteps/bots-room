@@ -694,6 +694,7 @@
       <button id="btn-run" type="button">▶ Run Pipeline</button>
       <button id="btn-beam-ai" type="button" style="background:#5b21b6;border-color:#8b5cf6;color:#ede9fe;">⚡ Beam AI Agent</button>
       <button id="btn-building-ai" type="button" style="background:#0f766e;border-color:#14b8a6;color:#ccfbf1;">🏢 Building AI Agent</button>
+      <button id="btn-hybrid-run" type="button" style="background:#9a3412;border-color:#f97316;color:#ffedd5;">🔄 Full Building + AI Redesign</button>
       <button id="btn-qa-error" type="button">⚠ Inject QA Error</button>
       <button id="btn-inspect" type="button">📋 Inspect Package</button>
       <button id="btn-approve" type="button" disabled>✓ Approve Deliverable</button>
@@ -878,6 +879,7 @@
       const btnRun = document.getElementById("btn-run");
       const btnBeamAi = document.getElementById("btn-beam-ai");
       const btnBuildingAi = document.getElementById("btn-building-ai");
+      const btnHybridRun = document.getElementById("btn-hybrid-run");
       const btnQaError = document.getElementById("btn-qa-error");
       const btnInspect = document.getElementById("btn-inspect");
       const btnApprove = document.getElementById("btn-approve");
@@ -1573,11 +1575,47 @@
             `
             : "";
 
+          const redesignItems = Array.isArray(data.redesign_summary) ? data.redesign_summary : [];
+          const redesignHtml = redesignItems.length
+            ? `
+              <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:#fb923c;">🔄 Before vs. After AI Member Redesign (${redesignItems.length})</h4>
+              <div id="review-redesign-card">
+                <table class="bom-table">
+                  <thead>
+                    <tr>
+                      <th>Member</th>
+                      <th>Before (b×h / DCR)</th>
+                      <th>After (b×h / DCR)</th>
+                      <th>Reinforcement Schedule</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${redesignItems.map((item) => {
+                      const bef = item.before || {};
+                      const aft = item.after || {};
+                      return `
+                        <tr>
+                          <td><strong>#${escapeHtml(item.member_id)}</strong> (${escapeHtml(item.section_id || "")})</td>
+                          <td style="color:var(--err);">${Number(bef.width_mm || 0).toFixed(0)}×${Number(bef.depth_mm || 0).toFixed(0)} mm · DCR ${Number(bef.governing_dcr || 0).toFixed(2)} (${escapeHtml(bef.status || "FAIL")})</td>
+                          <td style="color:var(--ok);">${Number(aft.width_mm || 0).toFixed(0)}×${Number(aft.depth_mm || 0).toFixed(0)} mm · DCR ${Number(aft.governing_dcr || 0).toFixed(2)}</td>
+                          <td>Top: <code>${escapeHtml(aft.bars_top || "")}</code> · Bot: <code>${escapeHtml(aft.bars_bot || "")}</code> · Stirrups: <code>${escapeHtml(aft.stirrups_support || "")}</code></td>
+                          <td style="color:var(--ok);font-weight:700;">${escapeHtml(aft.status || "PASS")}</td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `
+            : "";
+
           reviewModalBody.innerHTML = `
             <div class="qa-pill ${qa.passed ? "pass" : "fail"}">
               ${qa.passed ? "✓ QA PASSED" : "✕ QA ALERT"} · ${escapeHtml(qa.code_standard || "NSCP 2015 / ACI 318-19")}
             </div>
             <p style="margin-top:0;font-size:12px;color:var(--muted);">${escapeHtml(qa.notes || "")}</p>
+            ${redesignHtml}
             ${diagramHtml}
             ${calcSheetHtml}
             <h4 style="margin:10px 0 4px;font-family:var(--mono);font-size:12px;color:var(--accent);">PNS 49 BOM / BOQ Quantity &amp; Cost Summary</h4>
@@ -1602,6 +1640,11 @@
         "structural_office",
         "Run full 3D DSM analysis and NSCP 2015 RC design, auto-resolve failures, merge clashing footings, and export NBCP 302-5 OBO package.",
         "DEMO-001"
+      ));
+      btnHybridRun.addEventListener("click", () => triggerPipeline(
+        false,
+        "hybrid_redesign",
+        "Run full building 3D DSM analysis, redesign any failing RC beams via struct-AI FastMCP, push member overrides, and regenerate CAD/BOM."
       ));
       btnQaError.addEventListener("click", () => triggerPipeline(true, "office_bridge"));
       btnInspect.addEventListener("click", () => openReviewModal());

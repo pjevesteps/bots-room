@@ -259,9 +259,26 @@ def test_deliverables_endpoint_and_file_download(server_data_dir: Path) -> None:
     assert trav_raw.status_code in (400, 404)
 
 
-def _build_mock_structural_app() -> FastAPI:
+def _build_mock_structural_app(
+    initial_failing_beam: bool = False,
+    overrides_received: list[dict[str, Any]] | None = None,
+) -> FastAPI:
     mock_app = FastAPI(title="Mock Structural AI Office")
     projects: dict[str, dict[str, Any]] = {}
+    beam_state: dict[str, Any] = {
+        "member_id": 1,
+        "section_id": "B-2F-1",
+        "floor_level": "2F",
+        "width_mm": 300.0,
+        "depth_mm": 400.0,
+        "length_m": 6.0,
+        "mu_neg_start_knm": 185.0,
+        "mu_pos_mid_knm": 135.0,
+        "mu_neg_end_knm": 185.0,
+        "vu_max_kn": 158.0,
+        "status": "FAIL" if initial_failing_beam else "PASS",
+        "governing_dcr": 1.28 if initial_failing_beam else 0.72,
+    }
 
     @mock_app.get("/api/health")
     def health():
@@ -300,7 +317,7 @@ def _build_mock_structural_app() -> FastAPI:
         return {
             "generated_at": "2026-01-01T00:00:00Z",
             "source": "internal_dsm",
-            "beam_designs": [{"member_id": 1, "status": "PASS", "governing_dcr": 0.72}],
+            "beam_designs": [dict(beam_state)],
             "column_designs": [{"member_id": 2, "status": "PASS", "governing_dcr": 0.65}],
             "footing_designs": [{"footing_tag": "F1", "status": "PASS", "governing_dcr": 0.58}],
             "story_drifts": [{"story": "2F", "status": "PASS"}],
@@ -318,6 +335,24 @@ def _build_mock_structural_app() -> FastAPI:
 
     @mock_app.post("/api/projects/{project_id}/design/run")
     def run_design(project_id: str):
+        return _passing_analysis()
+
+    @mock_app.patch("/api/projects/{project_id}/design/override-member")
+    def override_member(project_id: str, payload: dict[str, Any]):
+        if overrides_received is not None:
+            overrides_received.append(payload)
+        upd = payload.get("updates") or {}
+        if "width_mm" in upd:
+            beam_state["width_mm"] = float(upd["width_mm"])
+        if "depth_mm" in upd:
+            beam_state["depth_mm"] = float(upd["depth_mm"])
+        beam_state["bars_top_start"] = upd.get("bars_top_start", "4-20mm")
+        beam_state["bars_bot_mid"] = upd.get("bars_bot_mid", "3-20mm")
+        beam_state["bars_top_end"] = upd.get("bars_top_end", "4-20mm")
+        beam_state["stirrups_support"] = upd.get("stirrups_support", "10mm @ 100mm")
+        beam_state["stirrups_midspan"] = upd.get("stirrups_midspan", "10mm @ 150mm")
+        beam_state["governing_dcr"] = 0.76
+        beam_state["status"] = "PASS"
         return _passing_analysis()
 
     @mock_app.post("/api/projects/{project_id}/design/auto-resolve")
@@ -701,5 +736,84 @@ def test_structural_office_workflow(tmp_path: Path) -> None:
         httpd.shutdown()
         httpd.server_close()
         mock_thread.join(timeout=5)
+
+
+def test_hybrid_redesign_workflow(tmp_path: Path) -> None:
+    overrides_log: list[dict[str, Any]] = []
+    mock_app = _build_mock_structural_app(
+        initial_failing_beam=True,
+        overrides_received=overrides_log,
+    )
+    config = uvicorn.Config(mock_app, host="127.0.0.1", port=8769, log_level="error")
+    mock_server = uvicorn.Server(config)
+    thread = threading.Thread(target=mock_server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            r = httpx.get("http://127.0.0.1:8769/api/health", timeout=1.0)
+            if r.status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.05)
+
+    hybrid_data_dir = tmp_path / "hybrid_e2e"
+    hybrid_proc = _start_bots_room_server(
+        data_dir=hybrid_data_dir,
+        port=8770,
+        structural_backend_url="http://127.0.0.1:8769",
+    )
+    hybrid_url = "http://127.0.0.1:8770"
+
+    try:
+        run_resp = httpx.post(
+            f"{hybrid_url}/api/run",
+            json={
+                "project_id": "HYBRID-01",
+                "mode": "hybrid_redesign",
+                "simulate_qa_error": False,
+            },
+            timeout=5.0,
+        )
+        assert run_resp.status_code == 200
+
+        state = poll_until_stage("awaiting_approval", base_url=hybrid_url, timeout=30.0)
+        assert state["project_id"] == "HYBRID-01"
+        assert state["requires_human_approval"] is True
+        assert state["qa_summary"]["passed"] is True
+
+        # Verify struct-AI resized the failing beam and pushed override back to :8769
+        assert len(overrides_log) == 1
+        assert overrides_log[0]["target_type"] == "beam"
+        assert overrides_log[0]["target_id"] == "1"
+        assert float(overrides_log[0]["updates"]["depth_mm"]) > 400.0
+
+        deliv = httpx.get(f"{hybrid_url}/api/deliverables/HYBRID-01", timeout=5.0).json()
+        assert len(deliv["redesign_summary"]) == 1
+        item = deliv["redesign_summary"][0]
+        assert item["before"]["governing_dcr"] == 1.28
+        assert item["before"]["status"] == "FAIL"
+        assert item["after"]["governing_dcr"] <= 1.0
+        assert item["after"]["status"] == "PASS"
+        assert float(item["after"]["depth_mm"]) > float(item["before"]["depth_mm"])
+
+        approve_resp = httpx.post(f"{hybrid_url}/api/approve", timeout=5.0)
+        assert approve_resp.status_code == 200
+        shipped_state = httpx.get(f"{hybrid_url}/api/state", timeout=5.0).json()
+        assert shipped_state["stage"] == "shipped"
+        assert (hybrid_data_dir / "03_ready_to_ship" / "HYBRID-01_hybrid_redesign.json").exists()
+        assert (hybrid_data_dir / "03_ready_to_ship" / "HYBRID-01_PNS49_BOM.csv").exists()
+    finally:
+        hybrid_proc.terminate()
+        try:
+            hybrid_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            hybrid_proc.kill()
+            hybrid_proc.wait(timeout=5)
+        mock_server.should_exit = True
+        thread.join(timeout=5)
+
 
 

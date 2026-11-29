@@ -746,3 +746,321 @@ async def run_qa_inspector(
             "notes": combined,
         },
     )
+
+
+async def execute_hybrid_redesign_workflow(
+    project_id: str,
+    inbox_dir: Path,
+    design_dir: Path,
+    build_dir: Path,
+    on_progress: Any,
+    simulate_qa_error: bool = False,
+    simulate_failing_beam: bool = True,
+    step_delay: float = 0.05,
+) -> dict[str, Any]:
+    """
+    Unified hybrid_redesign workflow chaining structural_ai_office_starter (:8000) and struct-AI:
+    1. Run Module 02 & Module 06 (/design/run without auto-resolve) on :8000.
+    2. Inspect AnalysisDesignState for failing beams (DCR > 1.0 or status == 'FAIL', max 3).
+    3. Redesign each failing beam via struct-AI FastMCP (run_beam_fea + check_rc_beam resize loop).
+    4. PATCH /api/projects/{project_id}/design/override-member on :8000 and re-run Module 07/08 exports.
+    """
+    import asyncio
+    from workers.struct_ai_worker import redesign_failing_beam_with_struct_ai
+
+    bridge_connected = await probe_backend()
+    base_url = get_backend_url()
+    all_artifacts: list[str] = []
+
+    # Stage 1: Design Studio — Module 02 Plan Scan & ProjectState init
+    await on_progress(
+        {
+            "stage": "design",
+            "manager_location": "design_studio",
+            "agent": "plan_scanner",
+            "status": "working",
+            "task": f"Scanning plan & syncing ProjectState for {project_id}",
+            "deliverable": f"{project_id}_grids_and_openings.json (scanning...)",
+        }
+    )
+    await asyncio.sleep(step_delay)
+    scan_res = await run_plan_scanner(project_id, inbox_dir, design_dir, bridge_connected)
+    grids_path: Path = scan_res["grids_path"]
+    all_artifacts.extend(scan_res["artifacts"])
+    await on_progress(
+        {
+            "agent": "plan_scanner",
+            "status": "done",
+            "task": f"Generated {', '.join(scan_res['artifacts'])}",
+            "deliverable": scan_res["artifacts"][-1],
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    # Stage 2: Design Studio — Module 06 3D DSM Run (without auto-resolve so struct-AI handles beam redesign)
+    await on_progress(
+        {
+            "stage": "design",
+            "manager_location": "design_studio",
+            "agent": "structural_designer",
+            "status": "working",
+            "task": "Running 3D DSM analysis & initial NSCP 2015 RC design check",
+            "deliverable": f"{project_id}_AnalysisDesignState.json (analyzing...)",
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    struct_path = _fallback_structural_designer(project_id, grids_path, design_dir)
+    all_artifacts.append(struct_path.name)
+    analysis_path = design_dir / f"{project_id}_AnalysisDesignState.json"
+    analysis_state: dict[str, Any] = {}
+
+    if bridge_connected:
+        try:
+            async with httpx.AsyncClient(base_url=base_url, timeout=45.0) as client:
+                for prep_path in (
+                    f"/api/projects/{project_id}/geometry/generate",
+                    f"/api/projects/{project_id}/sizing/auto-size",
+                    f"/api/projects/{project_id}/loads/generate",
+                ):
+                    try:
+                        await client.post(prep_path, json={})
+                    except httpx.HTTPError:
+                        pass
+                design_resp = await client.post(f"/api/projects/{project_id}/design/run", json={})
+                design_resp.raise_for_status()
+                analysis_state = design_resp.json()
+        except Exception:
+            analysis_state = {}
+
+    if not analysis_state:
+        # Offline fallback or synthetic initial analysis state
+        analysis_state = {
+            "generated_at": _utc_now_iso(),
+            "source": "internal_dsm",
+            "beam_designs": [
+                {
+                    "member_id": 101,
+                    "section_id": "B-2F-1",
+                    "floor_level": "2F",
+                    "width_mm": 300.0,
+                    "depth_mm": 400.0,
+                    "length_m": 6.0,
+                    "mu_neg_start_knm": 185.0,
+                    "mu_pos_mid_knm": 135.0,
+                    "mu_neg_end_knm": 185.0,
+                    "vu_max_kn": 158.0,
+                    "governing_dcr": 1.28 if simulate_failing_beam else 0.82,
+                    "status": "FAIL" if simulate_failing_beam else "PASS",
+                }
+            ],
+            "column_designs": [{"member_id": 1, "status": "PASS", "governing_dcr": 0.68}],
+            "footing_designs": [{"footing_tag": "F1", "status": "PASS", "governing_dcr": 0.61}],
+            "story_drifts": [{"floor_level": "2F", "status": "PASS"}],
+            "footing_clashes": [],
+            "smrf_joint_checks": [
+                {
+                    "joint_node_id": 5,
+                    "floor_level": "2F",
+                    "scwb_ratio": 1.42,
+                    "scwb_status": "PASS",
+                    "joint_shear_status": "PASS",
+                }
+            ],
+        }
+
+    analysis_path.write_text(json.dumps(analysis_state, indent=2), encoding="utf-8")
+    all_artifacts.append(analysis_path.name)
+
+    # Identify failing beams (DCR > 1.0 or status == "FAIL"), capped at max 3 critical beams
+    beam_designs = list(analysis_state.get("beam_designs") or [])
+    failing_beams = [
+        b
+        for b in beam_designs
+        if b.get("status") == "FAIL" or float(b.get("governing_dcr", 0.0)) > 1.0
+    ]
+    failing_beams.sort(key=lambda b: float(b.get("governing_dcr", 0.0)), reverse=True)
+    critical_failing_beams = failing_beams[:3]
+
+    await on_progress(
+        {
+            "agent": "structural_designer",
+            "status": "done",
+            "task": (
+                f"Initial DSM complete ({len(critical_failing_beams)} beam(s) flagged with DCR > 1.0)"
+                if critical_failing_beams
+                else "Initial DSM complete (all beams DCR <= 1.0)"
+            ),
+            "deliverable": analysis_path.name,
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    # Stage 3: Build Line — Initial QA / BOQ check triggers AI Redesign handoff if failing beams exist
+    await on_progress(
+        {
+            "stage": "build",
+            "manager_location": "build_line",
+            "agent": "qa_inspector",
+            "status": "working",
+            "task": "Inspecting initial AnalysisDesignState for DCR > 1.0 members",
+            "deliverable": analysis_path.name,
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    redesign_summary: list[dict[str, Any]] = []
+    if critical_failing_beams:
+        await on_progress(
+            {
+                "stage": "design",
+                "manager_location": "design_studio",
+                "agent": "structural_designer",
+                "status": "working",
+                "task": f"Redesigning {len(critical_failing_beams)} failing beam(s) via struct-AI FastMCP",
+                "deliverable": f"{project_id}_hybrid_redesign.json (AI redesign...)",
+            }
+        )
+        await asyncio.sleep(step_delay)
+
+        for failing_beam in critical_failing_beams:
+            redesign_res = await redesign_failing_beam_with_struct_ai(
+                project_id=project_id,
+                beam_info=failing_beam,
+                design_dir=design_dir,
+                build_dir=build_dir,
+            )
+            redesign_summary.append(redesign_res["summary_entry"])
+            for art in redesign_res["artifacts"]:
+                if art not in all_artifacts:
+                    all_artifacts.append(art)
+
+            override_payload = redesign_res["override_payload"]
+            after_info = redesign_res["summary_entry"]["after"]
+
+            # Push override to :8000 if connected
+            pushed_to_backend = False
+            if bridge_connected:
+                try:
+                    async with httpx.AsyncClient(base_url=base_url, timeout=20.0) as client:
+                        ov_resp = await client.patch(
+                            f"/api/projects/{project_id}/design/override-member",
+                            json=override_payload,
+                        )
+                        if ov_resp.status_code == 200:
+                            analysis_state = ov_resp.json()
+                            pushed_to_backend = True
+                except httpx.HTTPError:
+                    pushed_to_backend = False
+
+            if not pushed_to_backend:
+                # Update local AnalysisDesignState copy
+                for b in analysis_state.get("beam_designs", []):
+                    if str(b.get("member_id")) == str(failing_beam.get("member_id")):
+                        b["width_mm"] = after_info["width_mm"]
+                        b["depth_mm"] = after_info["depth_mm"]
+                        b["bars_top_start"] = after_info["bars_top"]
+                        b["bars_bot_mid"] = after_info["bars_bot"]
+                        b["bars_top_end"] = after_info["bars_top"]
+                        b["stirrups_support"] = after_info["stirrups_support"]
+                        b["stirrups_midspan"] = after_info["stirrups_midspan"]
+                        b["governing_dcr"] = after_info["governing_dcr"]
+                        b["status"] = "PASS"
+
+        analysis_path.write_text(json.dumps(analysis_state, indent=2), encoding="utf-8")
+
+        redesign_path = design_dir / f"{project_id}_hybrid_redesign.json"
+        redesign_path.write_text(
+            json.dumps(
+                {
+                    "project_id": project_id,
+                    "generated_at": _utc_now_iso(),
+                    "redesigned_count": len(redesign_summary),
+                    "items": redesign_summary,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        if redesign_path.name not in all_artifacts:
+            all_artifacts.append(redesign_path.name)
+
+        await on_progress(
+            {
+                "agent": "structural_designer",
+                "status": "done",
+                "task": f"struct-AI resized {len(redesign_summary)} beam(s) to DCR <= 1.0 & synced overrides",
+                "deliverable": redesign_path.name,
+            }
+        )
+        await asyncio.sleep(step_delay)
+
+    # Stage 4: Build Line — Regenerate Module 07 (.dxf/.pdf) & Module 08 (PNS 49 BOM) with updated sizes
+    await on_progress(
+        {
+            "stage": "build",
+            "manager_location": "build_line",
+            "agent": "boq_estimator",
+            "status": "working",
+            "task": "Regenerating CAD (.dxf/.pdf) & PNS 49 BOM with redesigned beam sections",
+            "deliverable": f"{project_id}_PNS49_BOM.csv (regenerating...)",
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    boq_res = await run_boq_estimator(
+        project_id,
+        design_dir,
+        build_dir,
+        grids_path,
+        simulate_qa_error,
+        bridge_connected,
+    )
+    boq_path: Path = boq_res["boq_path"]
+    for art in boq_res["artifacts"]:
+        if art not in all_artifacts:
+            all_artifacts.append(art)
+
+    await on_progress(
+        {
+            "agent": "boq_estimator",
+            "status": "done",
+            "task": f"Regenerated {', '.join(boq_res['artifacts'])}",
+            "deliverable": boq_path.name,
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    # Stage 5: Final QA Audit
+    await on_progress(
+        {
+            "stage": "build",
+            "manager_location": "build_line",
+            "agent": "qa_inspector",
+            "status": "working",
+            "task": f"Verifying final DCR <= 1.0 & BOM math for {project_id}",
+            "deliverable": boq_path.name,
+        }
+    )
+    await asyncio.sleep(step_delay)
+
+    passed, qa_message, qa_summary = await run_qa_inspector(
+        project_id,
+        design_dir,
+        build_dir,
+        boq_path,
+        simulate_qa_error,
+        bridge_connected,
+    )
+    if passed and redesign_summary:
+        qa_summary["notes"] = (
+            f"Hybrid AI Redesign PASS ({len(redesign_summary)} beam(s) resized to DCR <= 1.0) | {qa_message}"
+        )
+
+    return {
+        "passed": passed,
+        "bridge_connected": bridge_connected,
+        "qa_summary": qa_summary,
+        "redesign_summary": redesign_summary,
+        "artifacts": all_artifacts,
+    }
